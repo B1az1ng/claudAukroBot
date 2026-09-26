@@ -1,0 +1,1135 @@
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Sequence
+
+
+# ---------------------------------------------------------------------------
+# Generic text normalization
+# ---------------------------------------------------------------------------
+
+_HYPHENS_RE = re.compile(r"[‐-‒–—−]")
+_WHITESPACE_RE = re.compile(r"\s+")
+_NON_MODEL_CHARS_RE = re.compile(r"[^\w.\-]+", re.UNICODE)
+
+
+MARKETING_PHRASES: tuple[str, ...] = (
+    "originální balení",
+    "originalni baleni",
+    "top stav",
+    "nový",
+    "nové",
+    "nove",
+    "super",
+    "sleva",
+    "akce",
+    "záruka",
+    "zaruka",
+    "krásný",
+    "krasny",
+)
+
+# These words must not affect model_key. They are NOT rejection words.
+# listing_classifier.py decides whether an advert is an accessory.
+MODEL_NOISE_WORDS: tuple[str, ...] = (
+    "krabice",
+    "krabička",
+    "krabicka",
+    "nabíječka",
+    "nabijecka",
+    "obal",
+    "pouzdro",
+    "kryt",
+    "barva",
+)
+
+
+WINDOWS_BRANDS: tuple[str, ...] = (
+    "acer",
+    "lenovo",
+    "asus",
+    "hp",
+    "dell",
+    "msi",
+    "alienware",
+)
+
+
+def normalize_text(text: str) -> str:
+    """
+    Perform deterministic generic text normalization.
+
+    Czech diacritics are intentionally preserved here because the
+    classifier may need them. Model extraction additionally creates
+    an ASCII/no-diacritics variant internally.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+
+    value = unicodedata.normalize("NFKC", text).lower().strip()
+
+    value = _HYPHENS_RE.sub("-", value)
+
+    # Czech listings sometimes use decimal comma for screen sizes.
+    # Only a standalone number ("15,6", "1,86 TB"), never "M1,16GB"
+    # (chip followed by a list separator).
+    value = re.sub(
+        r"(?<![a-z\d])(\d{1,3}),(?=\d)",
+        r"\1.",
+        value,
+    )
+
+    # Glued product names: ``MacBookAir`` / ``MacbookPro``.
+    value = re.sub(r"\bmacbook(?=(?:air|pro|neo)\b)", "macbook ", value)
+
+    # Marketplace shorthand ``128g`` / ``64G`` / ``1T`` for capacities.
+    value = re.sub(
+        r"\b(16|32|64|128|256|512)\s*g\b",
+        r"\1gb",
+        value,
+    )
+    value = re.sub(r"\b([124])\s*t\b", r"\1tb", value)
+
+    # Common marketplace shorthand: ``16/512GB`` means 16 GB RAM and
+    # 512 GB storage. Expand it before generic slash removal so the
+    # hardware extractor does not lose the RAM value.
+    value = re.sub(
+        r"\b(8|12|16|24|32|48|64)\s*/\s*"
+        r"(128|256|512|1000|1024|2000|2048)\s*(?:gb|g)\b",
+        lambda match: f"{match.group(1)}gb {match.group(2)}gb",
+        value,
+        flags=re.IGNORECASE,
+    )
+    # Bare "16/512" (no unit) is the same shorthand; the pair of values is
+    # specific enough (first = typical RAM, second = typical SSD).
+    value = re.sub(
+        r"\b(8|16|24|32|64)\s*/\s*(128|256|512|1024|2048)\b(?!\s*(?:gb|g|tb|mb|mhz))",
+        lambda match: f"{match.group(1)}gb {match.group(2)}gb",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"\b(8|12|16|24|32|48|64)\s*/\s*(1|2|4)\s*tb\b",
+        lambda match: f"{match.group(1)}gb {match.group(2)}tb",
+        value,
+        flags=re.IGNORECASE,
+    )
+
+    # Turn punctuation/separators into spaces while keeping dots and
+    # hyphens useful for model numbers such as ANV17-41 and 13.3.
+    value = value.replace("_", " ")
+    value = value.replace("/", " ")
+    value = value.replace("\\", " ")
+    value = value.replace("+", " ")
+
+    value = _NON_MODEL_CHARS_RE.sub(" ", value)
+
+    # Normalize capacities.
+    value = re.sub(
+        r"(?<![\d.])(\d+)\s*(gb|tb)\b",
+        lambda match: (
+            f"{int(match.group(1))}{match.group(2)}"
+        ),
+        value,
+        flags=re.IGNORECASE,
+    )
+
+    value = _WHITESPACE_RE.sub(" ", value).strip()
+
+    return value
+
+
+def _strip_diacritics(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+
+    return "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+
+
+def _ascii_normalized(text: str) -> str:
+    return normalize_text(
+        _strip_diacritics(normalize_text(text))
+    )
+
+
+def _remove_phrase(
+    text: str,
+    phrase: str,
+) -> str:
+    normalized_phrase = _ascii_normalized(phrase)
+
+    pattern = (
+        r"(?<!\w)"
+        + re.escape(normalized_phrase)
+        + r"(?!\w)"
+    )
+
+    return re.sub(pattern, " ", text)
+
+
+def _prepare_model_text(title: str) -> str:
+    text = _ascii_normalized(title)
+
+    for phrase in MARKETING_PHRASES:
+        text = _remove_phrase(text, phrase)
+
+    for word in MODEL_NOISE_WORDS:
+        text = _remove_phrase(text, word)
+
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+# ---------------------------------------------------------------------------
+# Common hardware extraction
+# ---------------------------------------------------------------------------
+
+def _canonical_capacity(
+    number: int,
+    unit: str,
+) -> str:
+    unit = unit.lower()
+
+    # Common equivalent laptop storage representations.
+    if unit == "gb":
+        if number in {1000, 1024}:
+            return "1tb"
+
+        if number in {2000, 2048}:
+            return "2tb"
+
+        if number in {4000, 4096}:
+            return "4tb"
+
+    return f"{number}{unit}"
+
+
+def _capacity_matches(
+    text: str,
+) -> list[tuple[str, int, int]]:
+    results: list[tuple[str, int, int]] = []
+
+    for match in re.finditer(
+        r"(?<![\d.])(\d{1,4})(gb|tb)\b",
+        text,
+    ):
+        number = int(match.group(1))
+        unit = match.group(2)
+
+        results.append(
+            (
+                _canonical_capacity(number, unit),
+                match.start(),
+                match.end(),
+            )
+        )
+
+    return results
+
+
+def _capacity_to_gb(capacity: str) -> int:
+    match = re.fullmatch(
+        r"(\d+)(gb|tb)",
+        capacity,
+    )
+
+    if match is None:
+        return 0
+
+    value = int(match.group(1))
+
+    if match.group(2) == "tb":
+        return value * 1024
+
+    return value
+
+
+def _extract_labeled_capacity(
+    text: str,
+    labels: Sequence[str],
+) -> str | None:
+    labels_pattern = "|".join(
+        re.escape(label)
+        for label in labels
+    )
+
+    patterns = (
+        rf"(?<![\d.])(\d{{1,4}})(gb|tb)\s*(?:{labels_pattern})\b",
+        rf"\b(?:{labels_pattern})\s*(\d{{1,4}})(gb|tb)\b",
+    )
+
+    for pattern in patterns:
+        match = re.search(pattern, text)
+
+        if match:
+            return _canonical_capacity(
+                int(match.group(1)),
+                match.group(2),
+            )
+
+    return None
+
+
+def _looks_like_gpu_memory(
+    text: str,
+    start: int,
+    capacity: str | None = None,
+) -> bool:
+    """Best-effort guard against treating explicit VRAM as system RAM.
+
+    Marketplace titles commonly look like ``RTX 4050 16GB 512GB`` where
+    ``16GB`` is system RAM, so merely appearing after a GPU model is not
+    enough.  Treat a capacity as VRAM when it is explicitly labelled as
+    VRAM/GPU memory, or when a small (<= 12 GB) capacity immediately follows
+    an RTX/GTX/Radeon model.  Larger unlabeled capacities are much more likely
+    to be system RAM in laptop listings.
+    """
+    context = text[max(0, start - 32):start]
+
+    if re.search(r"(?:vram|gpu\s+memory)\s*$", context):
+        return True
+
+    if capacity is None:
+        return False
+
+    gb = _capacity_to_gb(capacity)
+
+    if gb > 12:
+        return False
+
+    return bool(
+        re.search(
+            r"(?:rtx|gtx|nv)\s*-?\s*\d{3,4}"
+            r"(?:\s*(?:ti|super))?\s*$"
+            r"|(?:radeon\s+)?rx\s*-?\s*\d{4}[a-z]{0,2}\s*$",
+            context,
+        )
+    )
+
+
+def _extract_ram_storage(
+    text: str,
+) -> tuple[str | None, str | None]:
+    ram = _extract_labeled_capacity(
+        text,
+        (
+            "ram",
+            "memory",
+            "pamet",
+        ),
+    )
+
+    storage = _extract_labeled_capacity(
+        text,
+        (
+            "ssd",
+            "storage",
+            "disk",
+            "uloziste",
+        ),
+    )
+
+    # Avoid interpreting titles such as ``8GB | SSD`` as an 8 GB SSD, or
+    # ``64GB RAM SSD`` as both 64 GB RAM and 64 GB storage.  Tiny storage
+    # values are not useful for the target market and duplicate RAM/storage
+    # makes the model key falsely look complete.
+    if storage is not None:
+        if _capacity_to_gb(storage) < 64 or storage == ram:
+            storage = None
+
+    matches = _capacity_matches(text)
+
+    if ram is None:
+        for capacity, start, _ in matches:
+            gb = _capacity_to_gb(capacity)
+
+            if (
+                gb <= 64
+                and not _looks_like_gpu_memory(
+                    text,
+                    start,
+                    capacity,
+                )
+            ):
+                ram = capacity
+                break
+
+    if storage is None:
+        # TB values are almost always storage in laptop titles.
+        for capacity, _, _ in matches:
+            if capacity.endswith("tb"):
+                storage = capacity
+                break
+
+    if storage is None:
+        for capacity, start, _ in matches:
+            gb = _capacity_to_gb(capacity)
+
+            if gb < 128:
+                continue
+
+            if _looks_like_gpu_memory(text, start, capacity):
+                continue
+
+            if capacity == ram:
+                continue
+
+            storage = capacity
+            break
+
+    if storage == ram:
+        storage = None
+
+    return ram, storage
+
+
+def _extract_cpu(text: str) -> str | None:
+    # Intel Core Ultra.
+    match = re.search(
+        r"\b(?:intel\s+)?(?:core\s+)?ultra\s+"
+        r"([579])"
+        r"(?:\s*[- ]?\s*(\d{3}[a-z]{0,3}))?"
+        r"\b",
+        text,
+    )
+
+    if match:
+        result = f"core ultra {match.group(1)}"
+
+        if match.group(2):
+            result += f" {match.group(2)}"
+
+        return result
+
+    # Marketplace shorthand such as ``U5-235U`` / ``U9-290HX`` is
+    # commonly used for Intel Core Ultra CPUs. Require the hyphen and a
+    # suffix so legacy chips such as Intel U7300 are not misclassified.
+    match = re.search(
+        r"\bu([579])\s*-\s*(\d{3}[a-z]{1,3})\b",
+        text,
+    )
+
+    if match:
+        return f"core ultra {match.group(1)} {match.group(2)}"
+
+    # AMD Ryzen AI.
+    match = re.search(
+        r"\b(?:amd\s+)?ryzen[\s-]+ai[\s-]+"
+        r"([3579])"
+        r"(?:\s*[- ]?\s*(\d{3,4}[a-z]{0,3}))?"
+        r"\b",
+        text,
+    )
+
+    if match:
+        result = f"ryzen ai {match.group(1)}"
+
+        if match.group(2):
+            result += f" {match.group(2)}"
+
+        return result
+
+    # Compact marketplace shorthand such as ``R7-5850U``.
+    match = re.search(
+        r"\br([3579])\s*-\s*(\d{4}[a-z]{1,3})\b",
+        text,
+    )
+
+    if match:
+        return f"ryzen {match.group(1)} {match.group(2)}"
+
+    # Standard AMD Ryzen.
+    match = re.search(
+        r"\b(?:amd\s+)?ryzen[\s-]+"
+        r"([3579])"
+        r"(?:\s*[- ]?\s*(\d{3,4}[a-z]{0,3}))?"
+        r"\b",
+        text,
+    )
+
+    if match:
+        result = f"ryzen {match.group(1)}"
+
+        if match.group(2):
+            result += f" {match.group(2)}"
+
+        return result
+
+    # Intel i3/i5/i7/i9.
+    match = re.search(
+        r"\b(?:intel\s+)?(?:core\s+)?"
+        r"i([3579])"
+        r"(?:\s*[- ]?\s*(\d{4,5}[a-z0-9]{0,4}))?"
+        r"\b",
+        text,
+    )
+
+    if match:
+        family = f"i{match.group(1)}"
+
+        if match.group(2):
+            return f"{family}-{match.group(2)}"
+
+        return family
+
+    return None
+
+
+def _extract_gpu(text: str) -> str | None:
+    # NVIDIA GeForce RTX / GTX.
+    match = re.search(
+        r"\b(?:nvidia\s+)?(?:geforce\s+)?"
+        r"(rtx|gtx)\s*-?\s*(\d{3,4})"
+        r"(?:\s*(ti|super))?"
+        r"\b",
+        text,
+    )
+
+    if match:
+        result = (
+            f"{match.group(1)} {match.group(2)}"
+        )
+
+        if match.group(3):
+            result += f" {match.group(3)}"
+
+        return result
+
+    # AMD Radeon RX.
+    match = re.search(
+        r"\b(?:amd\s+)?(?:radeon\s+)?"
+        r"rx\s*-?\s*(\d{4}[a-z]{0,2})\b",
+        text,
+    )
+
+    if match:
+        return f"rx {match.group(1)}"
+
+    # Intel Arc discrete GPUs.
+    match = re.search(
+        r"\b(?:intel\s+)?arc\s+"
+        r"([a-z]\d{3}[a-z]?)\b",
+        text,
+    )
+
+    if match:
+        return f"arc {match.group(1)}"
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# iPhone
+# ---------------------------------------------------------------------------
+
+_IPHONE_STORAGE_VALUES = {
+    "16gb",
+    "32gb",
+    "64gb",
+    "128gb",
+    "256gb",
+    "512gb",
+    "1tb",
+    "2tb",
+}
+
+
+def _normalize_iphone(
+    text: str,
+) -> str | None:
+    match = re.search(
+        r"\biphone\s*"
+        r"(se|xr|xs|x|\d{1,2})"
+        r"(e|s)?"
+        r"(?:\s*(pro\s*max|promax|pro|plus|mini))?"
+        r"\b",
+        text,
+    )
+
+    if match is None:
+        return None
+
+    generation = match.group(1)
+
+    if match.group(2):
+        generation += match.group(2)
+
+    parts = [
+        "iphone",
+        generation,
+    ]
+
+    # SE needs year/generation information where available.
+    if generation == "se":
+        year_match = re.search(
+            r"\b(2016|2020|2022)\b",
+            text,
+        )
+
+        if year_match:
+            parts.append(year_match.group(1))
+
+    suffix: str | None = None
+
+    matched_suffix = match.group(3)
+    # Only look for a detached variant word right after the model, so
+    # "iPhone 13 + AirPods Pro" does not become "iphone 13 pro".
+    nearby_match = re.match(
+        r"\s*(?:\d{2,4}(?:gb|tb)\s+)?(pro\s+max|pro|plus|mini)\b",
+        text[match.end():],
+    )
+    nearby = nearby_match.group(1) if nearby_match else ""
+    if matched_suffix:
+        compact_suffix = re.sub(r"\s+", "", matched_suffix)
+        suffix = (
+            "pro max"
+            if compact_suffix == "promax"
+            else compact_suffix
+        )
+    elif re.search(r"\bpro\s+max\b", nearby):
+        suffix = "pro max"
+    elif re.search(r"\bpro\b", nearby):
+        suffix = "pro"
+    elif re.search(r"\bplus\b", nearby):
+        suffix = "plus"
+    elif re.search(r"\bmini\b", nearby):
+        suffix = "mini"
+
+    if suffix:
+        parts.append(suffix)
+
+    storage: str | None = None
+
+    for capacity, _, _ in _capacity_matches(text):
+        if capacity in _IPHONE_STORAGE_VALUES:
+            storage = capacity
+            break
+
+    if storage:
+        parts.append(storage)
+
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# MacBook
+# ---------------------------------------------------------------------------
+
+def _extract_macbook_screen(
+    text: str,
+) -> str | None:
+    match = re.search(
+        r"\bmacbook\s+(?:air|pro|neo)\s+"
+        r"(11|12|13(?:\.3)?|14(?:\.2)?|"
+        r"15(?:\.3)?|16(?:\.2)?)\b",
+        text,
+    )
+
+    if match:
+        return match.group(1)
+
+    match = re.search(
+        r"\b"
+        r"(11|12|13(?:\.3)?|14(?:\.2)?|"
+        r"15(?:\.3)?|16(?:\.2)?)"
+        r"\s*(?:inch|inches|palcu)\b",
+        text,
+    )
+
+    if match:
+        return match.group(1)
+
+    return None
+
+
+def _extract_apple_chip(
+    text: str,
+) -> str | None:
+    match = re.search(
+        r"\bm([1-5])"
+        r"(?:\s+(pro|max|ultra))?"
+        r"\b",
+        text,
+    )
+
+    if match is None:
+        return None
+
+    result = f"m{match.group(1)}"
+
+    if match.group(2):
+        result += f" {match.group(2)}"
+
+    return result
+
+
+def _normalize_macbook(
+    text: str,
+) -> str | None:
+    if not re.search(r"\bmacbook\b", text):
+        return None
+
+    variant_match = re.search(
+        r"\bmacbook\s+(air|pro|neo)\b",
+        text,
+    )
+
+    if variant_match is None:
+        # "MacBook" alone does not identify the model safely enough.
+        return None
+
+    variant = variant_match.group(1)
+
+    parts = [
+        "macbook",
+        variant,
+    ]
+
+    screen = _extract_macbook_screen(text)
+
+    if screen:
+        parts.append(screen)
+
+    apple_chip = _extract_apple_chip(text)
+
+    cpu = apple_chip or _extract_cpu(text)
+
+    # Intel MacBooks frequently need year to distinguish generations.
+    if apple_chip is None:
+        year_match = re.search(
+            r"\b(20(?:0[8-9]|1\d|2[0-6]))\b",
+            text,
+        )
+
+        if year_match:
+            parts.append(year_match.group(1))
+
+    if cpu:
+        parts.append(cpu)
+
+    ram, storage = _extract_ram_storage(text)
+
+    if ram:
+        parts.append(ram)
+
+    if storage:
+        parts.append(storage)
+
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Windows laptops
+# ---------------------------------------------------------------------------
+
+SERIES_PATTERNS: dict[str, tuple[str, ...]] = {
+    "acer": (
+        r"\bnitro\s+v\s*(?:15|16|17)\b",
+        r"\bnitro\s+(?:5|16|17)\b",
+        r"\bpredator\s+helios\s+neo\s+\d{2}\b",
+        r"\bpredator\s+helios\s+\d{2,3}\b",
+        r"\baspire\s+[a-z]?\d+[a-z0-9-]*\b",
+        r"\bswift\s+go\s+\d+\b",
+        r"\bswift\s+\d+\b",
+    ),
+    "lenovo": (
+        r"\blegion\s+\d+\s+pro\b",
+        r"\blegion\s+pro\s+\d+\b",
+        r"\blegion\s+\d+i?\b",
+        r"\bloq\s+\d{2}[a-z0-9-]*\b",
+        r"\bideapad\s+gaming\s+\d+\b",
+        r"\bideapad\s+[a-z]?\d+[a-z0-9-]*\b",
+        r"\bthinkpad\s+x1\s+(?:yoga|carbon)(?:\s+g\d+)?\b",
+        r"\bthinkpad\s+[a-z]\d+[a-z0-9-]*(?:\s+g\d+)?\b",
+        r"\bthinkbook\s+\d{2}g\d+(?:\s+[a-z0-9]+)?\b",
+        r"\byoga\s+slim\s+\d+\b",
+        r"\byoga\s+\d+\b",
+    ),
+    "asus": (
+        r"\brog\s+strix\s+[a-z]\d{2}\b",
+        r"\brog\s+zephyrus\s+[a-z]\d{2}\b",
+        r"\btuf\s+gaming\s+[af]\d{2}\b",
+        r"\bvivobook\s+(?:pro\s+)?\d{2}\b",
+        r"\bzenbook\s+(?:pro\s+)?\d{2}\b",
+    ),
+    "hp": (
+        r"\bomen\s+\d{2}\b",
+        r"\bvictus\s+\d{2}\b",
+        r"\bpavilion\s+gaming\s+\d{2}\b",
+        r"\belitebook\s+\d{3}\s+g\d+\b",
+        r"\bprobook\s+\d{3}\s+g\d+\b",
+        r"\bprobook\s+\d+\s+g\d+[a-z]?\b",
+        r"\bzbook\s+fury\s+\d+\s+g\d+\b",
+        r"\bomnibook\s+x\s+flip\s+\d{2}-[a-z0-9-]+\b",
+    ),
+    "dell": (
+        r"\bg\d{2}\s+\d{4}\b",
+        r"\bxps\s+\d{2}\s*-?\s*\d{4}\b",
+        r"\bxps\s+\d{2}\b",
+        r"\blatitude\s+\d{4}\b",
+        r"\binspiron\s+\d{2}\s*-?\s*\d{4}\b",
+        r"\binspiron\s+\d{2}\b",
+        r"\bprecision\s+\d{4}\b",
+        r"\balienware\s+[mx]\d{2}(?:\s+r\d+)?\b",
+    ),
+    "alienware": (
+        r"\balienware\s+\d{2}\s+area-51\b",
+        r"\balienware\s+area-51\b",
+        r"\balienware\s+[mx]\d{2}(?:\s+r\d+)?\b",
+    ),
+    "msi": (
+        r"\bkatana\s+(?:gf)?\d{2}\b",
+        r"\bcyborg\s+\d{2}\b",
+        r"\bthin\s+gf\d{2}\b",
+        r"\braider\s+ge\d{2}\b",
+        r"\bvector\s+gp\d{2}\b",
+        r"\bstealth\s+\d{2}\b",
+        r"\bprestige\s+\d{2}\b",
+        r"\bmodern\s+\d{2}\b",
+        r"\bbravo\s+\d{2}\b",
+    ),
+}
+
+
+MODEL_CODE_PATTERNS: dict[str, tuple[str, ...]] = {
+    "acer": (
+        r"\banv\d{2}-\d{2,3}[a-z0-9-]*\b",
+        r"\ba\d{3}-\d{2}[a-z0-9-]*\b",
+        r"\bsfg\d{2}-\d{2}[a-z0-9-]*\b",
+        r"\ban\d{3,4}-\d{2,3}[a-z0-9-]*\b",
+        r"\bphn\d{2}-\d{2,3}[a-z0-9-]*\b",
+        r"\bph\d{3}-\d{2,3}[a-z0-9-]*\b",
+        r"\bpt\d{3}-\d{2,3}[a-z0-9-]*\b",
+    ),
+    "lenovo": (
+        r"\b82[a-z0-9]{5,14}\b",
+        r"\b83[a-z0-9]{5,14}\b",
+        # Product codes such as 15ACH6H / 16IRX9 / 16ACH6 / 15IMH05.
+        r"\b1[3-8][a-z]{3}\d{1,2}[a-z]?\b",
+    ),
+    "asus": (
+        r"\b(?:g|gu|ga|gx|fa|fx|ux|um|m|x)"
+        r"\d{3,4}[a-z0-9-]{0,16}\b",
+    ),
+    "hp": (
+        r"\b(?:15|16|17)-[a-z]{1,3}\d{3,5}[a-z0-9]*\b",
+    ),
+    "dell": (),
+    "alienware": (),
+    "msi": (
+        r"\bms-\d{4}\b",
+        r"\b[a-z]\d{2}[a-z]{2,5}\b",
+        r"\b[a-z]\d[a-z]{2,4}-\d{3}[a-z0-9]*\b",
+    ),
+}
+
+
+def _extract_brand(
+    text: str,
+) -> str | None:
+    for brand in WINDOWS_BRANDS:
+        if re.search(
+            rf"\b{re.escape(brand)}\b",
+            text,
+        ):
+            return brand
+
+    # Marketplace titles often omit the manufacturer and only name a
+    # well-known product family. Infer the canonical brand conservatively.
+    inferred_families: tuple[tuple[str, str], ...] = (
+        ("lenovo", r"\b(?:thinkpad|thinkbook|legion|loq|ideapad)\b"),
+        ("asus", r"\b(?:rog|tuf|vivobook|zenbook|expertbook)\b"),
+        ("acer", r"\b(?:nitro|predator|swift|aspire|travelmate)\b"),
+        ("hp", r"\b(?:omen|victus|elitebook|probook|zbook)\b"),
+        ("dell", r"\b(?:xps|latitude|inspiron|precision)\b"),
+        ("msi", r"\b(?:katana|cyborg|raider|vector|stealth)\b"),
+    )
+
+    for brand, pattern in inferred_families:
+        if re.search(pattern, text):
+            return brand
+
+    return None
+
+
+def _canonical_series(series: str) -> str:
+    """Make spelling variants of one product line identical.
+
+    ``Nitro V15`` == ``Nitro V 15``; ``XPS 13-9340`` == ``XPS 13 9340``;
+    ``Inspiron 15-3520`` == ``Inspiron 15 3520``.
+    """
+    series = re.sub(r"\bnitro v(\d{2})\b", r"nitro v \1", series)
+    series = re.sub(
+        r"\b(xps|inspiron) (\d{2})-(\d{4})\b",
+        r"\1 \2 \3",
+        series,
+    )
+    return series
+
+
+def _extract_series(
+    brand: str,
+    text: str,
+) -> str | None:
+    for pattern in SERIES_PATTERNS.get(
+        brand,
+        (),
+    ):
+        match = re.search(pattern, text)
+
+        if match:
+            series = _WHITESPACE_RE.sub(
+                " ",
+                match.group(0),
+            ).strip()
+            return _canonical_series(
+                re.sub(r"\s*-\s*", "-", series)
+            )
+
+    return None
+
+
+def _extract_model_code(
+    brand: str,
+    text: str,
+) -> str | None:
+    for pattern in MODEL_CODE_PATTERNS.get(
+        brand,
+        (),
+    ):
+        match = re.search(pattern, text)
+
+        if match:
+            return match.group(0)
+
+    return None
+
+
+def _normalize_windows_laptop(
+    text: str,
+) -> str | None:
+    brand = _extract_brand(text)
+
+    if brand is None:
+        return None
+
+    series = _extract_series(
+        brand,
+        text,
+    )
+
+    model_code = _extract_model_code(
+        brand,
+        text,
+    )
+
+    # A brand alone is too vague. Require at least an identifiable
+    # product line or manufacturer model code.
+    if series is None and model_code is None:
+        return None
+
+    parts = [brand]
+
+    if series:
+        series_part = series
+        prefix = f"{brand} "
+        if series_part.startswith(prefix):
+            series_part = series_part[len(prefix):]
+        if series_part:
+            parts.append(series_part)
+
+    if (
+        model_code
+        and (
+            series is None
+            or model_code not in series
+        )
+    ):
+        parts.append(model_code)
+
+    cpu = _extract_cpu(text)
+    gpu = _extract_gpu(text)
+    ram, storage = _extract_ram_storage(text)
+
+    if cpu:
+        parts.append(cpu)
+
+    if gpu:
+        parts.append(gpu)
+
+    if ram:
+        parts.append(ram)
+
+    if storage:
+        parts.append(storage)
+
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Public model normalizer
+# ---------------------------------------------------------------------------
+
+def normalize_model(
+    title: str,
+) -> str | None:
+    """
+    Convert a marketplace title into a deterministic model key.
+
+    Unknown or insufficiently identifiable products return None.
+    """
+    if not isinstance(title, str):
+        raise TypeError("title must be a string")
+
+    if not title.strip():
+        return None
+
+    text = _prepare_model_text(title)
+
+    iphone = _normalize_iphone(text)
+
+    if iphone:
+        return iphone
+
+    macbook = _normalize_macbook(text)
+
+    if macbook:
+        return macbook
+
+    windows_laptop = _normalize_windows_laptop(
+        text
+    )
+
+    if windows_laptop:
+        return windows_laptop
+
+    return None
+
+# ---------------------------------------------------------------------------
+# Price groups (used by automatic market prices)
+# ---------------------------------------------------------------------------
+
+_CAPACITY_TOKEN_RE = re.compile(r"^\d+(?:gb|tb)$")
+
+
+def price_group_key(model_key: str) -> str:
+    """Key under which market observations are pooled.
+
+    * iPhone / MacBook: the full key.  Storage (and RAM on a Mac) changes
+      the resale price a lot and titles state it reliably.
+    * Windows laptops: RAM/SSD tokens are dropped.  Exact configurations
+      almost never repeat, while series + CPU + GPU define the price level;
+      without pooling there would never be enough comparable listings.
+    """
+    if not isinstance(model_key, str):
+        raise TypeError("model_key must be a string")
+
+    tokens = model_key.split()
+
+    if not tokens or tokens[0] == "iphone":
+        return model_key.strip()
+
+    if tokens[0] == "macbook":
+        return _macbook_group_key(tokens)
+
+    return _laptop_group_key(model_key)
+
+
+_GPU_IN_KEY_RE = re.compile(
+    r"\b(?:(?:rtx|gtx) \d{3,4}(?: (?:ti|super))?|rx \d{4}[a-z]{0,2}|arc [a-z]\d{3}[a-z]?)\b"
+)
+_CPU_IN_KEY_RE = re.compile(
+    r"\b(?:i[3579](?:-\d{4,5}[a-z0-9]*)?|ryzen(?: ai)? [3579](?: \d{3,4}[a-z]{0,3})?|"
+    r"core ultra [579](?: \d{3}[a-z]{0,3})?)\b"
+)
+
+
+def _laptop_group_key(model_key: str) -> str:
+    """Windows laptop price group.
+
+    Gaming laptops are priced mainly by series + GPU ("lenovo legion 5
+    rtx 3060"), others by series + CPU; RAM/SSD and model codes are
+    dropped.  Without a GPU/CPU the series + model code is kept.
+    """
+    gpu = _GPU_IN_KEY_RE.search(model_key)
+    cpu = _CPU_IN_KEY_RE.search(model_key)
+    tokens = model_key.split()
+
+    # brand + product line = tokens before the first spec/model-code token
+    head: list[str] = []
+    for token in tokens:
+        if (
+            _CAPACITY_TOKEN_RE.fullmatch(token)
+            or re.fullmatch(r"(?:rtx|gtx|rx|arc|ryzen|core|i[3579](?:-\S+)?)", token)
+            or (re.search(r"\d", token) and re.search(r"[a-z]", token) and len(token) >= 5)
+        ):
+            break
+        head.append(token)
+
+    # A brand alone ("lenovo rtx 5070") is too vague to pool prices.
+    if len(head) >= 2 and gpu:
+        return " ".join(head + [gpu.group(0)])
+
+    if len(head) >= 2 and cpu:
+        return " ".join(head + [cpu.group(0)])
+
+    return " ".join(
+        token for token in tokens if not _CAPACITY_TOKEN_RE.fullmatch(token)
+    )
+
+
+# Base RAM of Apple-silicon MacBooks when a listing does not state it.
+_MAC_BASE_RAM = {"m1": "8gb", "m2": "8gb", "m3": "8gb", "m4": "16gb"}
+
+
+def _macbook_group_key(tokens: list[str]) -> str:
+    """One key for one MacBook configuration regardless of spelling.
+
+    "MacBook Air M1 256GB", "MacBook Air 13" M1 256GB" and
+    "MacBook Air 13,3" M1 8GB 256GB" describe the same machine:
+      * screen 13.3/13.6 -> 13, 14.2 -> 14, 15.3 -> 15, 16.2 -> 16;
+      * Air M1 exists only as 13";
+      * missing RAM of a plain M1/M2/M3 (M4) chip = its base RAM.
+    """
+    variant = tokens[1] if len(tokens) > 1 else ""
+    screen: str | None = None
+    year: str | None = None
+    chip: list[str] = []
+    ram: str | None = None
+    storage: str | None = None
+
+    index = 2
+    while index < len(tokens):
+        token = tokens[index]
+
+        if re.fullmatch(r"\d{2}(?:\.\d)?", token):
+            screen = token.split(".")[0]
+        elif re.fullmatch(r"20\d\d", token):
+            year = token
+        elif re.fullmatch(r"m[1-5]", token) or re.fullmatch(r"i[3579](?:-\S+)?", token):
+            chip.append(token)
+            if (
+                index + 1 < len(tokens)
+                and tokens[index + 1] in {"pro", "max", "ultra"}
+            ):
+                chip.append(tokens[index + 1])
+                index += 1
+        elif _CAPACITY_TOKEN_RE.fullmatch(token):
+            gb = int(re.sub(r"\D", "", token)) * (1024 if token.endswith("tb") else 1)
+            if gb <= 64 and ram is None:
+                ram = token
+            else:
+                storage = token
+        index += 1
+
+    if variant == "air" and chip[:1] == ["m1"]:
+        screen = screen or "13"
+
+    if ram is None and len(chip) == 1 and chip[0] in _MAC_BASE_RAM:
+        ram = _MAC_BASE_RAM[chip[0]]
+
+    parts = ["macbook", variant, screen, year, *chip, ram, storage]
+    return " ".join(part for part in parts if part)

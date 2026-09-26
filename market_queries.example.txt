@@ -1,0 +1,9 @@
+# Copy to market_queries.txt to replace the built-in list of searches.
+# One search per line. Each search covers every storage/RAM variant.
+iphone 13 pro
+iphone 14 pro
+iphone 15 pro
+macbook air m1
+macbook air m2
+lenovo legion 5
+asus rog strix g15

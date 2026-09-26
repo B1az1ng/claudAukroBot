@@ -1,0 +1,2118 @@
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
+import random
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import telebot
+from telebot import types
+
+import config
+import database
+import price_lookup
+from normalizer import normalize_model, price_group_key
+from arbitrage_engine import (
+    _is_stale,
+    assess_liquidity,
+    auction_is_viable,
+    calculate_fixed_deal,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+WORKER_INTERVAL_MIN = 5.0
+WORKER_INTERVAL_MAX = 10.0
+
+OUTBOX_BATCH_SIZE = 100
+
+DEAL_NOTIFICATION_KIND = "deal"
+REVIEW_NOTIFICATION_KIND = "manual_review"
+AUCTION_NOTIFICATION_KIND = "auction_reminder"
+
+# "25000 19000", also tolerated: "25000, 19000", "25000/19000",
+# "25000;19000".  Thousands separators inside a number are NOT supported on
+# purpose ("25 000 19 000" would be ambiguous).
+MANUAL_PRICE_RE = re.compile(
+    r"^\s*(\d+)\s*(?:[\s,;/|]|-)\s*(\d+)\s*$"
+)
+
+PRAGUE_TIMEZONE = ZoneInfo("Europe/Prague")
+
+
+# ---------------------------------------------------------------------------
+# Configuration / bot creation
+# ---------------------------------------------------------------------------
+
+
+def _telegram_chat_id() -> int:
+    config.require_telegram_config()
+
+    chat_id = config.TELEGRAM_CHAT_ID
+
+    if chat_id is None:
+        raise RuntimeError(
+            "TELEGRAM_CHAT_ID is not configured"
+        )
+
+    return int(chat_id)
+
+
+def create_bot() -> telebot.TeleBot:
+    config.require_telegram_config()
+
+    token = config.TELEGRAM_BOT_TOKEN
+
+    if not token:
+        raise RuntimeError(
+            "TELEGRAM_BOT_TOKEN is not configured"
+        )
+
+    bot = telebot.TeleBot(
+        token,
+        threaded=True,
+    )
+
+    bot.register_message_handler(
+        lambda message: handle_incoming_message(
+            bot,
+            message,
+        ),
+        content_types=["text"],
+    )
+
+    return bot
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+
+def _escape(
+    value: Any,
+    *,
+    max_length: int = 1000,
+) -> str:
+    if value is None:
+        return ""
+
+    text = str(value)
+
+    if len(text) > max_length:
+        text = (
+            text[:max_length - 1]
+            + "…"
+        )
+
+    return html.escape(
+        text,
+        quote=True,
+    )
+
+
+def _money(
+    value: int | None,
+) -> str:
+    if value is None:
+        return "неизвестно"
+
+    return (
+        f"{int(value):,}"
+        .replace(",", " ")
+        + " CZK"
+    )
+
+
+def _percentage(
+    value: float,
+) -> str:
+    return f"{value * 100:.1f} %"
+
+
+def _risk_flags(
+    value: Any,
+) -> list[str]:
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        return [
+            str(flag)
+            for flag in value
+            if str(flag).strip()
+        ]
+
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(
+                value
+            )
+
+            if isinstance(
+                parsed,
+                list,
+            ):
+                return [
+                    str(flag)
+                    for flag in parsed
+                    if str(flag).strip()
+                ]
+
+        except json.JSONDecodeError:
+            pass
+
+        if value.strip():
+            return [
+                value.strip()
+            ]
+
+    return []
+
+
+def _format_risks(
+    value: Any,
+) -> str:
+    flags = _risk_flags(
+        value
+    )
+
+    if not flags:
+        return "не обнаружены"
+
+    return ", ".join(
+        _escape(flag)
+        for flag in flags
+    )
+
+
+def _format_seller(
+    item: dict[str, Any],
+) -> str:
+    name = item.get(
+        "seller_name"
+    )
+
+    rating = item.get(
+        "seller_rating"
+    )
+
+    reviews = item.get(
+        "seller_reviews"
+    )
+
+    parts: list[str] = []
+
+    if name:
+        parts.append(
+            _escape(name)
+        )
+    else:
+        parts.append(
+            "не указан"
+        )
+
+    metadata: list[str] = []
+
+    if rating is not None:
+        try:
+            metadata.append(
+                f"рейтинг {float(rating):.1f}%"
+            )
+        except (
+            TypeError,
+            ValueError,
+        ):
+            pass
+
+    if reviews is not None:
+        try:
+            metadata.append(
+                f"отзывов: {int(reviews)}"
+            )
+        except (
+            TypeError,
+            ValueError,
+        ):
+            pass
+
+    if metadata:
+        parts.append(
+            " (" + ", ".join(
+                metadata
+            ) + ")"
+        )
+
+    return "".join(parts)
+
+
+def _effective_platform_fee(
+    item: dict[str, Any],
+) -> int:
+    value = item.get(
+        "platform_fee"
+    )
+
+    if value is None:
+        # Same rule as arbitrage_engine._get_platform_fee: no fee on Bazos.
+        value = (
+            0
+            if str(item.get("platform") or "").lower() == "bazos"
+            else config.DEFAULT_PLATFORM_FEE
+        )
+
+    try:
+        return max(
+            0,
+            int(value),
+        )
+    except (
+        TypeError,
+        ValueError,
+    ):
+        return 0
+
+
+def _shipping_price(
+    item: dict[str, Any],
+) -> int:
+    value = item.get(
+        "shipping_price"
+    )
+
+    try:
+        return max(
+            0,
+            int(value or 0),
+        )
+    except (
+        TypeError,
+        ValueError,
+    ):
+        return 0
+
+
+def _preferred_listing_price(
+    item: dict[str, Any],
+) -> int | None:
+    if item.get(
+        "buy_now_price"
+    ) is not None:
+        return int(
+            item["buy_now_price"]
+        )
+
+    if item.get(
+        "auction_price"
+    ) is not None:
+        return int(
+            item["auction_price"]
+        )
+
+    return None
+
+
+def _no_preview_kwargs() -> dict[str, Any]:
+    """Disable Telegram's link preview card (it duplicated the button)."""
+    options_cls = getattr(types, "LinkPreviewOptions", None)
+
+    if options_cls is not None:
+        return {"link_preview_options": options_cls(is_disabled=True)}
+
+    return {"disable_web_page_preview": True}
+
+
+def _send_html(
+    bot: telebot.TeleBot,
+    text: str,
+    *,
+    item: dict[str, Any] | None = None,
+    model_key: str | None = None,
+    markup: types.InlineKeyboardMarkup | None = None,
+) -> types.Message:
+    kwargs: dict[str, Any] = {
+        "parse_mode": "HTML",
+        **_no_preview_kwargs(),
+    }
+
+    if markup is None:
+        markup = _listing_markup(item, model_key)
+
+    if markup is not None:
+        kwargs["reply_markup"] = markup
+
+    return bot.send_message(
+        _telegram_chat_id(),
+        text,
+        **kwargs,
+    )
+
+
+def _listing_url(
+    item: dict[str, Any] | None,
+) -> str | None:
+    if not item:
+        return None
+
+    value = item.get("url")
+
+    if not isinstance(value, str):
+        return None
+
+    value = value.strip()
+
+    if not value.startswith(("https://", "http://")):
+        return None
+
+    return value
+
+
+_PLATFORM_LABELS = {
+    "aukro": "Aukro",
+    "bazos": "Bazoš",
+}
+
+
+def _listing_markup(
+    item: dict[str, Any] | None,
+    model_key: str | None = None,
+) -> types.InlineKeyboardMarkup | None:
+    """One clear "open" button + optional compact search buttons.
+
+    Layout:
+        [ 🔗 Открыть на Aukro          ]
+        [ 🔎 Alza      ] [ 🔎 Heureka  ]
+        [ 🔎 Bazoš     ] [ 🔎 Aukro    ]
+    """
+    url = _listing_url(item)
+    rows: list[list[types.InlineKeyboardButton]] = []
+
+    if url is not None:
+        platform = str((item or {}).get("platform") or "").lower()
+        label = _PLATFORM_LABELS.get(platform)
+        rows.append(
+            [
+                types.InlineKeyboardButton(
+                    text=(
+                        f"🔗 Открыть на {label}"
+                        if label
+                        else "🔗 Открыть объявление"
+                    ),
+                    url=url,
+                )
+            ]
+        )
+
+    if model_key:
+        buttons = [
+            types.InlineKeyboardButton(text=f"🔎 {name}", url=search_url)
+            for name, search_url in price_lookup.search_button_urls(
+                model_key
+            ).items()
+        ]
+        rows.extend(
+            buttons[index:index + 2]
+            for index in range(0, len(buttons), 2)
+        )
+
+    if not rows:
+        return None
+
+    markup = types.InlineKeyboardMarkup()
+
+    for row in rows:
+        markup.add(*row)
+
+    return markup
+
+
+def _similar_listings_text(
+    model_key: str,
+    *,
+    exclude_db_id: int | None = None,
+) -> str:
+    days = int(getattr(config, "SIMILAR_LISTING_DAYS", 30))
+
+    try:
+        stats = database.get_similar_listing_stats(
+            model_key,
+            exclude_db_id=exclude_db_id,
+            days=days,
+        )
+    except Exception:
+        # A hint must never block the notification itself.
+        logger.exception("Similar listing stats failed for %s", model_key)
+        return "Похожие объявления: ошибка расчёта"
+
+    if stats is None:
+        return f"Похожие объявления ({days} дн.): нет данных"
+
+    lines: list[str] = []
+
+    if stats.get("count"):
+        lines.append(
+            f"Похожие объявления Aukro+Bazoš ({days} дн., "
+            f"{stats['count']} шт.):\n"
+            f"мин <b>{_money(stats['min'])}</b> · "
+            f"медиана <b>{_money(stats['median'])}</b> · "
+            f"макс {_money(stats['max'])}"
+        )
+
+    if stats.get("sold_count"):
+        lines.append(
+            f"Реальные продажи: {stats['sold_count']} шт., "
+            f"медиана <b>{_money(stats.get('sold_median'))}</b>"
+        )
+
+    return "\n".join(lines) or f"Похожие объявления ({days} дн.): нет данных"
+
+
+_SOURCE_LABELS = {"heureka": "Heureka", "alza": "Alza"}
+
+
+def _shop_prices_text(model_key: str) -> str:
+    """New-item prices from e-shops (optional, hint only)."""
+    try:
+        results = price_lookup.lookup_model(model_key)
+    except Exception:
+        logger.exception("Shop price lookup failed for %s", model_key)
+        return ""
+
+    if not results:
+        return ""
+
+    lines: list[str] = []
+
+    for result in results:
+        label = _SOURCE_LABELS.get(result.source, result.source)
+        summary = result.summary()
+
+        if summary is not None:
+            lines.append(
+                f"{label}: от <b>{_money(summary['min'])}</b>, "
+                f"медиана {_money(summary['median'])} "
+                f"({summary['count']} шт.)"
+            )
+        elif result.status == "blocked":
+            lines.append(f"{label}: сайт ограничил доступ, см. кнопку")
+        else:
+            lines.append(f"{label}: не найдено, см. кнопку")
+
+    return (
+        "\n\nНовые в магазинах (не цена б/у!):\n"
+        + "\n".join(lines)
+    )
+
+
+def _liquidity_text(
+    item: dict[str, Any],
+    model_key: str,
+) -> str:
+    assessment = assess_liquidity(
+        item,
+        model_key,
+    )
+
+    labels = {
+        "high": "высокая",
+        "medium": "средняя",
+        "low": "низкая",
+    }
+
+    label = labels.get(
+        assessment.tier,
+        assessment.tier,
+    )
+
+    return (
+        f"{assessment.score}/100 ({label}, эвристика)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Manual-price reply listener
+# ---------------------------------------------------------------------------
+
+
+def _parse_manual_price_reply(
+    text: str | None,
+) -> tuple[int, int] | None:
+    if not text:
+        return None
+
+    match = MANUAL_PRICE_RE.fullmatch(
+        text
+    )
+
+    if match is None:
+        return None
+
+    market_price = int(
+        match.group(1)
+    )
+
+    max_total_cost = int(
+        match.group(2)
+    )
+
+    if (
+        market_price <= 0
+        or max_total_cost <= 0
+        or market_price
+        <= max_total_cost
+    ):
+        return None
+
+    return (
+        market_price,
+        max_total_cost,
+    )
+
+
+def _send_invalid_manual_price_message(
+    bot: telebot.TeleBot,
+) -> None:
+    _send_html(
+        bot,
+        (
+            "❌ <b>Неверный формат</b>\n\n"
+            "Ответь Reply ровно двумя "
+            "положительными целыми числами:\n\n"
+            "<code>"
+            "&lt;рыночная_цена&gt; "
+            "&lt;максимальная_итоговая_закупка&gt;"
+            "</code>\n\n"
+            "Например:\n"
+            "<code>25000 19000</code>\n\n"
+            "Рыночная цена должна быть больше "
+            "максимальной закупки."
+        ),
+    )
+
+
+HELP_TEXT = (
+    "<b>Команды</b>\n\n"
+    "<code>/check iPhone 15 Pro 256GB</code> — цена модели (ваша или "
+    "авто), похожие объявления, кнопки поиска.\n\n"
+    "<code>/price iPhone 15 Pro 256GB 17000 13500</code> — задать свою "
+    "цену: рынок и макс. итоговая закупка (перекрывает авто-цену).\n\n"
+    "<code>/stats</code> — сколько цен в базе.\n\n"
+    "Ещё цену можно задать <b>Reply</b> на «Нужна цена модели»: "
+    "<code>25000 19000</code>."
+)
+
+
+def _reference_source_text(model_key: str) -> str:
+    """One line: where the market price comes from."""
+    try:
+        info = database.get_reference_info(model_key)
+    except Exception:
+        logger.exception("Reference info failed for %s", model_key)
+        return ""
+
+    if info is None:
+        return ""
+
+    if info.get("source") != "auto":
+        return "Источник цены: <b>ваша цена</b>"
+
+    stats = info.get("stats") or {}
+    samples = stats.get("samples")
+    sold = stats.get("sold_samples") or 0
+    parts = [f"Источник цены: <b>авто</b> ({_escape(info['model_key'])})"]
+
+    if samples:
+        parts.append(
+            f"{samples} объявл."
+            + (f", {sold} продаж" if sold else "")
+            + f"; медиана {_money(stats.get('median'))}, "
+            f"диапазон {_money(stats.get('p25'))}–{_money(stats.get('p75'))}"
+        )
+
+    return "\n".join(parts)
+
+
+_PRICE_COMMAND_RE = re.compile(r"^(?P<model>.+?)\s+(?P<market>\d{3,7})\s+(?P<max>\d{3,7})\s*$")
+
+
+def _handle_price_command(bot: telebot.TeleBot, argument: str) -> None:
+    match = _PRICE_COMMAND_RE.match(argument.strip())
+
+    if match is None:
+        _send_html(
+            bot,
+            "Формат: <code>/price iPhone 15 Pro 256GB 17000 13500</code>\n"
+            "(модель, цена перепродажи, макс. итоговая закупка)",
+        )
+        return
+
+    model_key = normalize_model(match.group("model"))
+    market_price = int(match.group("market"))
+    max_total_cost = int(match.group("max"))
+
+    if model_key is None:
+        _send_html(bot, "❓ Не удалось определить модель, уточните название.")
+        return
+
+    # Stored for the price group, so every configuration/spelling of the
+    # model uses it (Windows laptops: series + GPU/CPU; MacBook: canonical).
+    model_key = price_group_key(model_key)
+
+    if not 0 < max_total_cost < market_price:
+        _send_html(bot, "❌ Макс. закупка должна быть меньше цены рынка.")
+        return
+
+    if not database.add_manual_price(
+        model_key=model_key,
+        display_name=model_key,
+        market_price=market_price,
+        max_total_cost=max_total_cost,
+    ):
+        _send_html(bot, "❌ Не удалось сохранить цену.")
+        return
+
+    _send_html(
+        bot,
+        "✅ <b>Цена сохранена</b>\n"
+        f"{_escape(model_key)}\n"
+        f"Рынок <b>{_money(market_price)}</b>, "
+        f"макс. закупка <b>{_money(max_total_cost)}</b>",
+    )
+
+
+def _handle_stats_command(bot: telebot.TeleBot) -> None:
+    counts = database.count_auto_prices()
+    _send_html(
+        bot,
+        "📊 <b>База цен</b>\n"
+        f"Ваши цены: <b>{counts['manual']}</b>\n"
+        f"Авто-цены: <b>{counts['auto']}</b>\n"
+        f"Собрано объявлений для оценки: <b>{counts['observations']}</b>",
+    )
+
+
+def _build_check_message(query: str) -> tuple[str, str | None]:
+    model_key = normalize_model(query)
+
+    if model_key is None:
+        return (
+            "❓ Не удалось определить модель.\n"
+            "Пример: <code>/check Lenovo Legion 5 RTX 3060 16GB 512GB</code>",
+            None,
+        )
+
+    reference = database.get_reference_price(model_key)
+
+    if reference is not None:
+        saved = (
+            f"Цена: рынок <b>{_money(reference.market_price)}</b>, "
+            f"макс. закупка <b>{_money(reference.max_total_cost)}</b>\n"
+            + _reference_source_text(model_key)
+        )
+    else:
+        saved = (
+            "Цены нет (ни вашей, ни авто: мало объявлений). "
+            "Задайте: <code>/price &lt;модель&gt; &lt;рынок&gt; &lt;макс&gt;</code>"
+        )
+
+    text = (
+        "🔎 <b>Проверка цены</b>\n"
+        f"<b>{_escape(model_key)}</b>\n\n"
+        f"{saved}\n\n"
+        + _similar_listings_text(model_key)
+        + _shop_prices_text(model_key)
+    )
+    return text, model_key
+
+
+def _handle_command(
+    bot: telebot.TeleBot,
+    text: str,
+) -> None:
+    command, _, argument = text.partition(" ")
+    # "/check@MyBot" in group chats.
+    command = command.split("@", 1)[0].lower()
+
+    if command in {"/check", "/cena"}:
+        if not argument.strip():
+            _send_html(bot, HELP_TEXT)
+            return
+
+        message_text, model_key = _build_check_message(argument.strip())
+        _send_html(bot, message_text, model_key=model_key)
+        return
+
+    if command in {"/price", "/cena_set", "/setprice"}:
+        _handle_price_command(bot, argument)
+        return
+
+    if command in {"/stats", "/statistika"}:
+        _handle_stats_command(bot)
+        return
+
+    if command in {"/start", "/help"}:
+        _send_html(bot, HELP_TEXT)
+
+
+def handle_incoming_message(
+    bot: telebot.TeleBot,
+    message: types.Message,
+) -> None:
+    try:
+        if (
+            message.chat.id
+            != _telegram_chat_id()
+        ):
+            logger.warning(
+                (
+                    "Ignoring Telegram message "
+                    "from unauthorized chat_id=%s"
+                ),
+                message.chat.id,
+            )
+            return
+
+        text = (getattr(message, "text", None) or "").strip()
+
+        if text.startswith("/"):
+            _handle_command(bot, text)
+            return
+
+        replied = getattr(
+            message,
+            "reply_to_message",
+            None,
+        )
+
+        if replied is None:
+            return
+
+        reply_message_id = (
+            replied.message_id
+        )
+
+        # Resolved requests are included so a price can be corrected by
+        # replying to the same request message again.
+        request = (
+            database.get_manual_request(
+                message.chat.id,
+                reply_message_id,
+                include_resolved=True,
+            )
+        )
+
+        if request is None:
+            return
+
+        parsed = (
+            _parse_manual_price_reply(
+                message.text
+            )
+        )
+
+        if parsed is None:
+            try:
+                _send_invalid_manual_price_message(
+                    bot
+                )
+            except Exception:
+                logger.exception(
+                    (
+                        "Failed to send invalid "
+                        "manual-price response"
+                    )
+                )
+
+            return
+
+        (
+            market_price,
+            max_total_cost,
+        ) = parsed
+
+        model_key = request[
+            "model_key"
+        ]
+
+        success = (
+            database.add_manual_price(
+                model_key=model_key,
+                display_name=model_key,
+                market_price=market_price,
+                max_total_cost=max_total_cost,
+            )
+        )
+
+        if not success:
+            logger.error(
+                (
+                    "database.add_manual_price() "
+                    "failed for model %s"
+                ),
+                model_key,
+            )
+
+            try:
+                _send_html(
+                    bot,
+                    (
+                        "❌ Не удалось сохранить цену "
+                        "в базе данных.\n"
+                        "Попробуй повторить Reply позже."
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to report DB error to Telegram"
+                )
+
+            return
+
+        database.resolve_manual_request(
+            int(request["id"])
+        )
+
+        try:
+            _send_html(
+                bot,
+                (
+                    "✅ <b>Цена сохранена</b>\n\n"
+                    f"Модель: {_escape(model_key)}\n"
+                    f"Рынок: <b>{_money(market_price)}</b>\n"
+                    "Максимальная итоговая закупка: "
+                    f"<b>{_money(max_total_cost)}</b>\n\n"
+                    "Все ожидающие объявления этой модели "
+                    "отправлены на повторную проверку."
+                ),
+            )
+
+        except Exception:
+            # Price is already safely stored; failure to send this
+            # acknowledgement must not undo the operation.
+            logger.exception(
+                (
+                    "Price for %s was saved, but "
+                    "Telegram confirmation failed"
+                ),
+                model_key,
+            )
+
+    except Exception:
+        logger.exception(
+            "Telegram message handler failed"
+        )
+
+
+# ---------------------------------------------------------------------------
+# A. Waiting for manual reference prices
+# ---------------------------------------------------------------------------
+
+
+def _build_manual_price_request(
+    item: dict[str, Any],
+    model_key: str,
+    *,
+    price_key: str | None = None,
+) -> str:
+    price = _preferred_listing_price(
+        item
+    )
+
+    exclude_id = item.get("id")
+    price_key = price_key or model_key
+    group_line = (
+        f"<i>цена будет применена ко всей группе; модель объявления: "
+        f"{_escape(model_key)}</i>\n"
+        if price_key != model_key
+        else ""
+    )
+
+    return (
+        "⚠️ <b>Нужна цена модели</b>\n"
+        f"<b>{_escape(price_key)}</b>\n"
+        f"{group_line}\n"
+        f"📦 {_escape(item.get('title'))}\n"
+        f"💰 <b>{_money(price)}</b> · "
+        f"ликвидность {_liquidity_text(item, model_key)}\n\n"
+        + _similar_listings_text(
+            model_key,
+            exclude_db_id=(
+                int(exclude_id) if isinstance(exclude_id, int) else None
+            ),
+        )
+        + _shop_prices_text(model_key)
+        + "\n\n"
+        "Ответь <b>Reply</b>: <code>цена_перепродажи макс_закупка</code>\n"
+        "Например: <code>25000 19000</code>"
+    )
+
+
+def _process_waiting_manual_item(
+    bot: telebot.TeleBot,
+    item: dict[str, Any],
+) -> None:
+    db_id = int(
+        item["id"]
+    )
+
+    model_key = item.get(
+        "normalized_model"
+    )
+
+    if (
+        not isinstance(
+            model_key,
+            str,
+        )
+        or not model_key.strip()
+    ):
+        database.update_item_status(
+            db_id,
+            "manual_review",
+        )
+
+        return
+
+    model_key = (
+        model_key.strip()
+    )
+
+    # Protect users upgrading an existing database: old rows may already be
+    # in waiting_manual_price from a version that had no liquidity gate.
+    # Re-check here before creating a Telegram request so stale low-quality
+    # candidates do not keep spamming after an update.
+    liquidity = assess_liquidity(
+        item,
+        model_key,
+        pooled=True,
+    )
+
+    if (
+        not liquidity.model_complete
+        or liquidity.score < config.MIN_LIQUIDITY_SCORE
+    ):
+        database.update_item_status(
+            db_id,
+            "ignored",
+        )
+        logger.info(
+            (
+                "Manual price request suppressed db_id=%d model=%s "
+                "liquidity=%d complete=%s"
+            ),
+            db_id,
+            model_key,
+            liquidity.score,
+            liquidity.model_complete,
+        )
+        return
+
+    # Price might have been added while this item was waiting.
+    if (
+        database.get_reference_price(
+            model_key
+        )
+        is not None
+    ):
+        database.update_item_status(
+            db_id,
+            "new",
+        )
+
+        return
+
+    # One request per PRICE GROUP: "lenovo legion 5 rtx 3060" covers every
+    # RAM/SSD configuration, the MacBook group covers every spelling.  The
+    # Reply then prices the whole group at once.
+    price_key = price_group_key(model_key)
+
+    existing_request = (
+        database
+        .get_open_manual_request_by_model(
+            price_key
+        )
+    ) or (
+        database.get_open_manual_request_by_model(model_key)
+        if price_key != model_key
+        else None
+    )
+
+    if existing_request is not None:
+        # Do not send another Telegram message for the same model.
+        # add_manual_price() later resets all such items to "new".
+        database.update_item_status(
+            db_id,
+            "manual_price_requested",
+        )
+
+        return
+
+    text = _build_manual_price_request(
+        item,
+        model_key,
+        price_key=price_key,
+    )
+
+    # Status is intentionally unchanged until Telegram succeeds.
+    sent_message = _send_html(
+        bot,
+        text,
+        item=item,
+        model_key=price_key,
+    )
+
+    database.save_manual_request(
+        telegram_chat_id=_telegram_chat_id(),
+        telegram_message_id=sent_message.message_id,
+        model_key=price_key,
+        item_db_id=db_id,
+    )
+
+    database.update_item_status(
+        db_id,
+        "manual_price_requested",
+    )
+
+    logger.info(
+        (
+            "Manual price requested for model=%s "
+            "db_id=%d telegram_message_id=%d"
+        ),
+        model_key,
+        db_id,
+        sent_message.message_id,
+    )
+
+
+def process_waiting_manual_prices(
+    bot: telebot.TeleBot,
+) -> int:
+    items = (
+        database.get_items_by_status(
+            "waiting_manual_price"
+        )
+    )
+
+    for item in items:
+        try:
+            _process_waiting_manual_item(
+                bot,
+                item,
+            )
+
+        except Exception:
+            logger.exception(
+                (
+                    "Failed manual-price notification "
+                    "for db_id=%r"
+                ),
+                item.get("id"),
+            )
+
+    return len(items)
+
+
+# ---------------------------------------------------------------------------
+# B. Fixed-price deal notifications
+# ---------------------------------------------------------------------------
+
+
+def _build_deal_dedupe_key(
+    item: dict[str, Any],
+) -> str:
+    return (
+        "deal:"
+        f"{item.get('buy_now_price')}:"
+        f"{_shipping_price(item)}:"
+        f"{_effective_platform_fee(item)}"
+    )
+
+
+def _build_deal_message(
+    item: dict[str, Any],
+    *,
+    market_price: int,
+    total_cost: int,
+    expected_profit: int,
+    roi: float,
+) -> str:
+    platform = (
+        str(
+            item.get(
+                "platform",
+                "unknown",
+            )
+        )
+        .strip()
+        .capitalize()
+    )
+
+    model_key = str(
+        item.get("normalized_model") or ""
+    )
+
+    liquidity_line = (
+        _liquidity_text(item, model_key)
+        if model_key
+        else "не рассчитана"
+    )
+
+    return (
+        "🚨 <b>ПОТЕНЦИАЛЬНЫЙ ФЛИП</b>\n\n"
+        f"<b>{_escape(item.get('title'))}</b>\n\n"
+        f"Площадка: {_escape(platform)}\n\n"
+        "Цена товара: "
+        f"<b>{_money(item.get('buy_now_price'))}</b>\n"
+        "Доставка: "
+        f"{_money(_shipping_price(item))}\n"
+        "Комиссия: "
+        f"{_money(_effective_platform_fee(item))}\n\n"
+        "Итого закупка: "
+        f"<b>{_money(total_cost)}</b>\n\n"
+        "Оценка рынка: "
+        f"<b>{_money(market_price)}</b>\n"
+        + (
+            _reference_source_text(model_key) + "\n"
+            if model_key
+            else ""
+        )
+        + "\n"
+        "Расчётная прибыль: "
+        f"<b>{_money(expected_profit)}</b>\n"
+        "ROI: "
+        f"<b>{_percentage(roi)}</b>\n\n"
+        "Модель:\n"
+        f"{_escape(item.get('normalized_model'))}\n\n"
+        "Ликвидность:\n"
+        f"<b>{liquidity_line}</b>\n\n"
+        "Продавец:\n"
+        f"{_format_seller(item)}\n\n"
+        "Риски:\n"
+        f"{_format_risks(item.get('risk_flags'))}"
+        + (
+            "\n\n" + _similar_listings_text(
+                model_key,
+                exclude_db_id=(
+                    int(item["id"]) if isinstance(item.get("id"), int) else None
+                ),
+            )
+            if model_key
+            else ""
+        )
+    )
+
+
+def _process_ready_deal(
+    bot: telebot.TeleBot,
+    item: dict[str, Any],
+) -> None:
+    db_id = int(
+        item["id"]
+    )
+
+    model_key = item.get(
+        "normalized_model"
+    )
+
+    if (
+        not isinstance(
+            model_key,
+            str,
+        )
+        or not model_key.strip()
+    ):
+        database.update_item_status(
+            db_id,
+            "manual_review",
+        )
+        return
+
+    # Telegram may have been unreachable for a while: do not announce a
+    # listing that disappeared from the site in the meantime.
+    if _is_stale(item):
+        database.update_item_status(db_id, "ignored")
+        return
+
+    reference = (
+        database.get_reference_price(
+            model_key
+        )
+    )
+
+    if reference is None:
+        database.update_item_status(
+            db_id,
+            "waiting_manual_price",
+        )
+        return
+
+    if item.get(
+        "buy_now_price"
+    ) is None:
+        if auction_is_viable(
+            item,
+            reference,
+        ):
+            database.update_item_status(
+                db_id,
+                "auction_watch",
+            )
+        else:
+            database.update_item_status(
+                db_id,
+                "ignored",
+            )
+
+        return
+
+    # Recalculate immediately before notifying so displayed numbers and
+    # engine decision cannot diverge after config changes.
+    analysis = calculate_fixed_deal(
+        item,
+        reference,
+    )
+
+    if not analysis.is_interesting:
+        if auction_is_viable(
+            item,
+            reference,
+        ):
+            database.update_item_status(
+                db_id,
+                "auction_watch",
+            )
+        else:
+            database.update_item_status(
+                db_id,
+                "ignored",
+            )
+
+        return
+
+    dedupe_key = (
+        _build_deal_dedupe_key(
+            item
+        )
+    )
+
+    if database.was_notification_sent(
+        db_id,
+        DEAL_NOTIFICATION_KIND,
+        dedupe_key,
+    ):
+        database.update_item_status(
+            db_id,
+            "deal_notified",
+        )
+        return
+
+    text = _build_deal_message(
+        item,
+        market_price=(
+            analysis.market_price
+        ),
+        total_cost=(
+            analysis.total_cost
+        ),
+        expected_profit=(
+            analysis.expected_profit
+        ),
+        roi=analysis.roi,
+    )
+
+    sent_message = _send_html(
+        bot,
+        text,
+        item=item,
+    )
+
+    # Record before status. If status update fails, next worker cycle sees
+    # the notification record and will not send the deal twice.
+    database.record_notification(
+        db_id,
+        DEAL_NOTIFICATION_KIND,
+        dedupe_key,
+        sent_message.message_id,
+    )
+
+    database.update_item_status(
+        db_id,
+        "deal_notified",
+    )
+
+    logger.info(
+        (
+            "Deal notification sent "
+            "db_id=%d message_id=%d"
+        ),
+        db_id,
+        sent_message.message_id,
+    )
+
+
+def process_ready_deals(
+    bot: telebot.TeleBot,
+) -> int:
+    items = (
+        database.get_items_by_status(
+            "ready_to_notify"
+        )
+    )
+
+    for item in items:
+        try:
+            _process_ready_deal(
+                bot,
+                item,
+            )
+
+        except Exception:
+            # Crucially: status remains ready_to_notify if send_message
+            # fails, so the worker can retry later.
+            logger.exception(
+                (
+                    "Failed deal notification "
+                    "for db_id=%r"
+                ),
+                item.get("id"),
+            )
+
+    return len(items)
+
+
+# ---------------------------------------------------------------------------
+# C. Manual-review notifications
+# ---------------------------------------------------------------------------
+
+
+def _review_dedupe_key(
+    item: dict[str, Any],
+) -> str:
+    reason = str(
+        item.get(
+            "classification_reason",
+            "",
+        )
+    )
+
+    flags = "|".join(
+        sorted(
+            _risk_flags(
+                item.get(
+                    "risk_flags"
+                )
+            )
+        )
+    )
+
+    signature = (
+        f"{reason}|{flags}"
+    )
+
+    digest = hashlib.sha256(
+        signature.encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
+
+    return (
+        "review:"
+        f"{item.get('buy_now_price')}:"
+        f"{item.get('auction_price')}:"
+        f"{digest}"
+    )
+
+
+def _build_manual_review_message(
+    item: dict[str, Any],
+) -> str:
+    price = _preferred_listing_price(
+        item
+    )
+
+    model = (
+        item.get(
+            "normalized_model"
+        )
+        or "не определена"
+    )
+
+    reason = (
+        item.get(
+            "classification_reason"
+        )
+        or "Причина не указана."
+    )
+
+    return (
+        "⚠️ <b>РУЧНАЯ ПРОВЕРКА</b>\n\n"
+        f"<b>{_escape(item.get('title'))}</b>\n\n"
+        f"Цена: {_money(price)}\n"
+        f"Модель: {_escape(model)}\n\n"
+        "Причина:\n"
+        f"{_escape(reason, max_length=1200)}\n\n"
+        "Риски:\n"
+        f"{_format_risks(item.get('risk_flags'))}"
+    )
+
+
+def _process_manual_review(
+    bot: telebot.TeleBot,
+    item: dict[str, Any],
+) -> None:
+    db_id = int(
+        item["id"]
+    )
+
+    dedupe_key = (
+        _review_dedupe_key(
+            item
+        )
+    )
+
+    if database.was_notification_sent(
+        db_id,
+        REVIEW_NOTIFICATION_KIND,
+        dedupe_key,
+    ):
+        database.update_item_status(
+            db_id,
+            "review_notified",
+        )
+        return
+
+    sent_message = _send_html(
+        bot,
+        _build_manual_review_message(
+            item
+        ),
+        item=item,
+    )
+
+    database.record_notification(
+        db_id,
+        REVIEW_NOTIFICATION_KIND,
+        dedupe_key,
+        sent_message.message_id,
+    )
+
+    database.update_item_status(
+        db_id,
+        "review_notified",
+    )
+
+
+def process_manual_reviews(
+    bot: telebot.TeleBot,
+) -> int:
+    items = (
+        database.get_items_by_status(
+            "manual_review"
+        )
+    )
+
+    for item in items:
+        try:
+            _process_manual_review(
+                bot,
+                item,
+            )
+
+        except Exception:
+            logger.exception(
+                (
+                    "Failed manual-review notification "
+                    "for db_id=%r"
+                ),
+                item.get("id"),
+            )
+
+    return len(items)
+
+
+# ---------------------------------------------------------------------------
+# D. Auction outbox
+# ---------------------------------------------------------------------------
+
+
+def _parse_datetime(
+    value: Any,
+) -> datetime | None:
+    if value is None:
+        return None
+
+    if isinstance(
+        value,
+        datetime,
+    ):
+        result = value
+
+    elif isinstance(
+        value,
+        str,
+    ):
+        raw = value.strip()
+
+        if not raw:
+            return None
+
+        if raw.endswith("Z"):
+            raw = (
+                raw[:-1]
+                + "+00:00"
+            )
+
+        try:
+            result = (
+                datetime.fromisoformat(
+                    raw
+                )
+            )
+        except ValueError:
+            return None
+
+    else:
+        return None
+
+    if result.tzinfo is None:
+        # Same rule as auction_watcher: Aukro times without an offset are
+        # Czech local time.  Using UTC here made the two processes disagree
+        # by 1-2 hours about whether an auction had already ended.
+        result = result.replace(
+            tzinfo=PRAGUE_TIMEZONE
+        )
+
+    return result
+
+
+def _auction_current_total(
+    item: dict[str, Any],
+) -> int | None:
+    auction_price = item.get(
+        "auction_price"
+    )
+
+    if auction_price is None:
+        return None
+
+    return (
+        int(auction_price)
+        + _shipping_price(item)
+        + _effective_platform_fee(item)
+    )
+
+
+def _format_remaining(
+    seconds: float,
+) -> str:
+    seconds_int = max(
+        0,
+        int(seconds),
+    )
+
+    minutes = (
+        seconds_int // 60
+    )
+
+    if minutes >= 60:
+        hours = minutes // 60
+        rest = minutes % 60
+
+        return (
+            f"{hours} ч {rest} мин"
+        )
+
+    return f"{minutes} мин"
+
+
+
+def _auction_threshold_is_stale(
+    threshold_minutes: int,
+    remaining_seconds: float,
+) -> bool:
+    """Return True when a queued reminder has missed its useful window.
+
+    Example: a 60-minute event that sat in the outbox until only 14 minutes
+    remain should be retired instead of being sent next to the 15-minute
+    reminder.  Removed thresholds are also retired after config changes.
+    """
+    configured = sorted(
+        {
+            int(value)
+            for value in config.AUCTION_NOTIFY_MINUTES
+            if int(value) > 0
+        },
+        reverse=True,
+    )
+
+    if threshold_minutes not in configured:
+        return True
+
+    lower_thresholds = [
+        value
+        for value in configured
+        if value < threshold_minutes
+    ]
+
+    if not lower_thresholds:
+        return False
+
+    next_lower = max(lower_thresholds)
+    return remaining_seconds <= next_lower * 60
+
+
+def _build_auction_message(
+    item: dict[str, Any],
+    *,
+    threshold_minutes: int,
+    current_total: int,
+    max_total_cost: int,
+    market_price: int,
+    remaining_seconds: float,
+) -> str:
+    extras = _shipping_price(item) + _effective_platform_fee(item)
+    max_bid = max(0, max_total_cost - extras)
+
+    buy_now_line = ""
+    if item.get("buy_now_price") is not None:
+        buy_now_line = (
+            "Koupit teď (отдельная цена): "
+            f"<b>{_money(item.get('buy_now_price'))}</b>\n"
+        )
+
+    return (
+        "⏰ <b>АУКЦИОН — осталось "
+        f"~{threshold_minutes} минут</b>\n\n"
+        f"<b>{_escape(item.get('title'))}</b>\n\n"
+        "Текущая ставка: "
+        f"<b>{_money(item.get('auction_price'))}</b>\n"
+        "<i>(текущая ставка — не финальная цена)</i>\n"
+        f"{buy_now_line}"
+        "Итого с расходами сейчас: "
+        f"<b>{_money(current_total)}</b>\n\n"
+        "Максимальная закупка: "
+        f"<b>{_money(max_total_cost)}</b>\n"
+        "Максимальная ставка (без доставки/комиссии): "
+        f"<b>{_money(max_bid)}</b>\n"
+        "Оценка рынка: "
+        f"<b>{_money(market_price)}</b>\n\n"
+        "До окончания:\n"
+        f"<b>{_escape(_format_remaining(remaining_seconds))}</b>\n\n"
+        "Риски:\n"
+        f"{_format_risks(item.get('risk_flags'))}"
+    )
+
+
+def _discard_stale_auction_outbox(
+    item_db_id: int,
+) -> None:
+    database.delete_pending_outbox_for_item(
+        item_db_id,
+        kind=AUCTION_NOTIFICATION_KIND,
+    )
+
+
+def _process_auction_outbox_row(
+    bot: telebot.TeleBot,
+    outbox: dict[str, Any],
+) -> None:
+    outbox_id = int(
+        outbox["id"]
+    )
+
+    item_db_id = int(
+        outbox["item_db_id"]
+    )
+
+    kind = str(
+        outbox["kind"]
+    )
+
+    dedupe_key = str(
+        outbox["dedupe_key"]
+    )
+
+    if (
+        kind
+        != AUCTION_NOTIFICATION_KIND
+    ):
+        logger.warning(
+            (
+                "Unknown outbox kind=%r "
+                "id=%d; leaving it untouched"
+            ),
+            kind,
+            outbox_id,
+        )
+        return
+
+    # If notifier crashed after record_notification but before marking
+    # outbox sent, retire it without sending a duplicate.
+    if database.was_notification_sent(
+        item_db_id,
+        kind,
+        dedupe_key,
+    ):
+        database.mark_notification_outbox_sent(
+            outbox_id
+        )
+        return
+
+    item = database.get_item(
+        item_db_id
+    )
+
+    if item is None:
+        # Foreign key should normally prevent this situation.
+        logger.warning(
+            (
+                "Outbox id=%d refers to "
+                "missing item %d"
+            ),
+            outbox_id,
+            item_db_id,
+        )
+        return
+
+    if (
+        item.get("status")
+        != "auction_watch"
+    ):
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+        return
+
+    ends_at = _parse_datetime(
+        item.get("ends_at")
+    )
+
+    if ends_at is None:
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+        return
+
+    now = datetime.now(
+        timezone.utc
+    )
+
+    remaining_seconds = (
+        ends_at.astimezone(
+            timezone.utc
+        )
+        - now
+    ).total_seconds()
+
+    if remaining_seconds <= 0:
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+
+        database.update_item_status(
+            item_db_id,
+            "ignored",
+        )
+
+        return
+
+    model_key = item.get(
+        "normalized_model"
+    )
+
+    if (
+        not isinstance(
+            model_key,
+            str,
+        )
+        or not model_key.strip()
+    ):
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+        return
+
+    reference = (
+        database.get_reference_price(
+            model_key
+        )
+    )
+
+    if reference is None:
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+
+        database.update_item_status(
+            item_db_id,
+            "waiting_manual_price",
+        )
+
+        return
+
+    current_total = (
+        _auction_current_total(
+            item
+        )
+    )
+
+    if current_total is None:
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+        return
+
+    if (
+        current_total
+        > reference.max_total_cost
+    ):
+        _discard_stale_auction_outbox(
+            item_db_id
+        )
+
+        database.update_item_status(
+            item_db_id,
+            "ignored",
+        )
+
+        return
+
+    payload = outbox.get(
+        "payload"
+    )
+
+    if not isinstance(
+        payload,
+        dict,
+    ):
+        payload = {}
+
+    threshold_raw = payload.get(
+        "threshold_minutes"
+    )
+
+    try:
+        threshold = int(
+            threshold_raw
+        )
+    except (
+        TypeError,
+        ValueError,
+    ):
+        try:
+            threshold = int(
+                dedupe_key.split(
+                    ":",
+                    1,
+                )[1]
+            )
+        except (
+            IndexError,
+            ValueError,
+        ):
+            logger.error(
+                (
+                    "Cannot determine auction threshold "
+                    "from outbox id=%d"
+                ),
+                outbox_id,
+            )
+            return
+
+    if _auction_threshold_is_stale(
+        threshold,
+        remaining_seconds,
+    ):
+        logger.info(
+            (
+                "Retiring stale auction reminder "
+                "item_db_id=%d threshold=%dm"
+            ),
+            item_db_id,
+            threshold,
+        )
+        database.mark_notification_outbox_sent(
+            outbox_id
+        )
+        return
+
+    text = _build_auction_message(
+        item,
+        threshold_minutes=threshold,
+        current_total=current_total,
+        max_total_cost=(
+            reference.max_total_cost
+        ),
+        market_price=(
+            reference.market_price
+        ),
+        remaining_seconds=remaining_seconds,
+    )
+
+    sent_message = _send_html(
+        bot,
+        text,
+        item=item,
+    )
+
+    # Important order:
+    # 1. actual Telegram send
+    # 2. durable notification dedupe record
+    # 3. mark outbox completed
+    database.record_notification(
+        item_db_id,
+        kind,
+        dedupe_key,
+        sent_message.message_id,
+    )
+
+    database.mark_notification_outbox_sent(
+        outbox_id
+    )
+
+    logger.info(
+        (
+            "Auction reminder sent "
+            "item_db_id=%d threshold=%dm "
+            "message_id=%d"
+        ),
+        item_db_id,
+        threshold,
+        sent_message.message_id,
+    )
+
+
+def process_auction_outbox(
+    bot: telebot.TeleBot,
+) -> int:
+    rows = (
+        database
+        .get_pending_notification_outbox(
+            limit=OUTBOX_BATCH_SIZE
+        )
+    )
+
+    for row in rows:
+        try:
+            _process_auction_outbox_row(
+                bot,
+                row,
+            )
+
+        except Exception:
+            # Outbox stays pending and will be retried.
+            logger.exception(
+                (
+                    "Failed to process notification "
+                    "outbox id=%r"
+                ),
+                row.get("id"),
+            )
+
+    return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Notification worker
+# ---------------------------------------------------------------------------
+
+
+def run_worker_cycle(
+    bot: telebot.TeleBot,
+) -> None:
+    # Auctions are most time-sensitive.
+    process_auction_outbox(
+        bot
+    )
+
+    process_ready_deals(
+        bot
+    )
+
+    process_manual_reviews(
+        bot
+    )
+
+    process_waiting_manual_prices(
+        bot
+    )
+
+
+def notification_worker(
+    bot: telebot.TeleBot,
+) -> None:
+    logger.info(
+        "Telegram notification worker started"
+    )
+
+    while True:
+        try:
+            run_worker_cycle(
+                bot
+            )
+
+        except Exception:
+            logger.exception(
+                "Unexpected notification worker failure"
+            )
+
+        delay = random.uniform(
+            WORKER_INTERVAL_MIN,
+            WORKER_INTERVAL_MAX,
+        )
+
+        time.sleep(
+            delay
+        )
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    config.configure_logging()
+    database.init_db()
+    config.require_telegram_config()
+
+    bot = create_bot()
+
+    worker = threading.Thread(
+        target=notification_worker,
+        args=(bot,),
+        name="telegram-notification-worker",
+        daemon=True,
+    )
+
+    worker.start()
+
+    logger.info(
+        (
+            "Telegram listener started "
+            "for chat_id=%s"
+        ),
+        _telegram_chat_id(),
+    )
+
+    # infinity_polling already contains its own reconnect/error loop.
+    # Call it only once.
+    bot.infinity_polling(
+        timeout=20,
+        long_polling_timeout=20,
+        skip_pending=False,
+        allowed_updates=["message"],
+    )
+
+
+if __name__ == "__main__":
+    config.run_service(main)

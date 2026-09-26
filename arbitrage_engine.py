@@ -1,0 +1,1329 @@
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+import random
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from typing import Any
+
+import config
+import database
+from contracts import (
+    ClassificationResult,
+    DealAnalysis,
+    ReferencePrice,
+)
+from listing_classifier import classify_listing
+from normalizer import normalize_model, price_group_key
+
+
+logger = logging.getLogger(__name__)
+
+
+ENGINE_INTERVAL_MIN = 5.0
+ENGINE_INTERVAL_MAX = 10.0
+
+DEFAULT_LOW_SELLER_REVIEW_THRESHOLD = 3
+
+# The project is intentionally scoped to iPhones and laptops.  Broad Bazos
+# search pages can contain promoted adverts from unrelated categories; those
+# must not become Telegram manual-review spam merely because the classifier
+# has no reason to hard-reject them.
+_TARGET_LISTING_RE = re.compile(
+    r"\b(?:"
+    r"iphone|macbook|notebook|laptop|ultrabook|"
+    r"acer|aspire|travelmate|nitro|predator|swift|"
+    r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|yoga|"
+    r"asus|rog|tuf|vivobook|zenbook|expertbook|"
+    r"hp|omen|victus|elitebook|probook|zbook|"
+    r"dell|xps|latitude|inspiron|precision|alienware|"
+    r"msi|katana|cyborg|raider|vector|stealth"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+# Title words that clearly describe an iPhone/laptop (not merely a brand that
+# also sells monitors, mice, docks...).  Used to decide whether a listing
+# whose model cannot be normalized deserves a Telegram manual review.
+_STRONG_DEVICE_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"iphone|macbook|notebook|laptop|ultrabook|"
+    r"aspire|travelmate|nitro|predator|swift|"
+    r"thinkpad|thinkbook|legion|loq|ideapad|yoga|"
+    r"rog|tuf|vivobook|zenbook|expertbook|"
+    r"omen|victus|elitebook|probook|zbook|envy|pavilion|spectre|"
+    r"xps|latitude|inspiron|precision|alienware|vostro|"
+    r"katana|cyborg|raider|vector|stealth|prestige|modern"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Aukro parameter tables contain value RANGES such as
+# "Velikost operacni pameti 12 – 15 GB" or "Kapacita disku 250 GB az 499 GB".
+# A range is never an exact spec and must not end up in model_key.
+_SPEC_RANGE_RE = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:gb|tb|ghz|mhz|\"|″)?\s*"
+    r"(?:–|—|−|-|až|az|do)\s*"
+    r"\d+(?:[.,]\d+)?\s*(?:gb|tb|ghz|mhz|\"|″)",
+    re.IGNORECASE,
+)
+
+
+def _strip_spec_ranges(text: str) -> str:
+    return _SPEC_RANGE_RE.sub(" ", text)
+
+
+@dataclass(frozen=True, slots=True)
+class LiquidityAssessment:
+    """Offline heuristic, not a measured sell-through probability."""
+
+    score: int
+    model_complete: bool
+    tier: str
+    reasons: tuple[str, ...]
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+
+def _as_non_negative_int(
+    value: Any,
+    *,
+    default: int = 0,
+) -> int:
+    if value is None:
+        return default
+
+    if isinstance(value, bool):
+        return default
+
+    if isinstance(value, int):
+        return max(0, value)
+
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+
+    return max(0, parsed)
+
+
+def _get_platform_fee(
+    item: dict[str, Any],
+) -> int:
+    scraped_fee = item.get(
+        "platform_fee"
+    )
+
+    if scraped_fee is not None:
+        return _as_non_negative_int(
+            scraped_fee
+        )
+
+    # Bazos charges the buyer nothing; DEFAULT_PLATFORM_FEE is the fallback
+    # for an Aukro lot whose fee could not be read.
+    if str(item.get("platform") or "").lower() == "bazos":
+        return 0
+
+    return _as_non_negative_int(
+        config.DEFAULT_PLATFORM_FEE
+    )
+
+
+def _get_shipping_price(
+    item: dict[str, Any],
+) -> int:
+    return _as_non_negative_int(
+        item.get("shipping_price")
+    )
+
+
+def _seller_review_threshold() -> int:
+    """
+    config.py created earlier does not yet define this option.
+
+    getattr keeps backward compatibility while allowing it to become
+    configurable later without modifying this module.
+    """
+    value = getattr(
+        config,
+        "LOW_SELLER_REVIEW_THRESHOLD",
+        DEFAULT_LOW_SELLER_REVIEW_THRESHOLD,
+    )
+
+    if isinstance(value, bool):
+        return DEFAULT_LOW_SELLER_REVIEW_THRESHOLD
+
+    try:
+        threshold = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_LOW_SELLER_REVIEW_THRESHOLD
+
+    return max(0, threshold)
+
+
+def _append_unique_flag(
+    flags: list[str],
+    flag: str,
+) -> None:
+    if flag not in flags:
+        flags.append(flag)
+
+
+def _apply_seller_risk(
+    item: dict[str, Any],
+    risk_flags: list[str],
+) -> list[str]:
+    """
+    Add a risk flag for explicitly known low seller history.
+
+    seller_reviews=None means "unknown", NOT zero.
+    This matters particularly for Bazos where a numeric public seller
+    rating may not be available.
+    """
+    result = list(risk_flags)
+
+    seller_reviews = item.get(
+        "seller_reviews"
+    )
+
+    if seller_reviews is None:
+        return result
+
+    try:
+        reviews = int(
+            seller_reviews
+        )
+    except (TypeError, ValueError):
+        return result
+
+    if reviews < _seller_review_threshold():
+        _append_unique_flag(
+            result,
+            "low_seller_history",
+        )
+
+    return result
+
+
+def _capacity_tokens(model_key: str) -> list[str]:
+    return re.findall(r"\b\d+(?:gb|tb)\b", model_key)
+
+
+def _has_cpu(model_key: str) -> bool:
+    return bool(
+        re.search(
+            # Bare "i5"/"i7"/"i9" counts: for Intel MacBooks the year +
+            # family is how the model is described in practice.
+            r"\b(?:i[3579](?:-?\d{4,5}[a-z0-9]*)?|"
+            r"ryzen(?:\s+ai)?\s+[3579](?:\s+\d{3,4}[a-z]*)?|"
+            r"core\s+ultra\s+[579](?:\s+\d{3}[a-z]*)?|"
+            r"m[1-5](?:\s+(?:pro|max|ultra))?)\b",
+            model_key,
+        )
+    )
+
+
+def _has_gpu(model_key: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:rtx|gtx)\s+\d{3,4}(?:\s+(?:ti|super))?\b"
+            r"|\brx\s+\d{4}[a-z]{0,2}\b"
+            r"|\barc\s+[a-z]\d{3}[a-z]?\b",
+            model_key,
+        )
+    )
+
+
+def _ram_and_storage_present(model_key: str) -> tuple[bool, bool]:
+    capacities = _capacity_tokens(model_key)
+
+    if model_key.startswith("iphone "):
+        return False, bool(capacities)
+
+    ram = False
+    storage = False
+
+    for token in capacities:
+        if token.endswith("tb"):
+            storage = True
+            continue
+
+        value = int(token[:-2])
+
+        if value <= 64 and not ram:
+            ram = True
+        elif value >= 128:
+            storage = True
+
+    return ram, storage
+
+
+_MODEL_CODE_RE = re.compile(
+    r"^(?:[a-z]{1,4}\d{3,4}[a-z0-9]*|[a-z]{2,4}\d{2}-\d{2,3}[a-z0-9-]*|"
+    r"1[3-8][a-z]{3}\d{1,2}[a-z]?)$"
+)
+
+
+def _has_model_code(group: str) -> bool:
+    """Manufacturer model code (G513IM, FA506IV, 16ACH6H, ANV15-51...)."""
+    return any(
+        _MODEL_CODE_RE.fullmatch(token)
+        and not re.fullmatch(r"(?:rtx|gtx|rx)\d+", token)
+        for token in group.split()[2:]
+    )
+
+
+def price_group_is_specific(model_key: str) -> bool:
+    """Does the PRICE GROUP of a model identify a price level?
+
+    * iPhone: storage known;
+    * MacBook: chip/CPU + storage known (RAM defaults to the base config);
+    * Windows laptop: series + CPU, GPU or manufacturer model code.
+      Plain "lenovo legion 5" spans 10-30k CZK and also matches spare
+      parts for that series - too vague to price.
+    """
+    tokens = model_key.split()
+
+    if not tokens:
+        return False
+
+    if tokens[0] == "iphone":
+        return any(token.endswith(("gb", "tb")) for token in tokens)
+
+    if tokens[0] == "macbook":
+        has_chip = any(
+            re.fullmatch(r"(?:m[1-5]|i[3579](?:-\S+)?)", token)
+            for token in tokens
+        )
+        # "8gb"/"16gb" is RAM; storage is >= 128 GB or TB.
+        has_storage = any(
+            token.endswith("tb")
+            or (token.endswith("gb") and token[:-2].isdigit() and int(token[:-2]) >= 128)
+            for token in tokens
+        )
+        return has_chip and has_storage
+
+    group = price_group_key(model_key)
+    return len(group.split()) >= 3 and (
+        _has_cpu(group) or _has_gpu(group) or _has_model_code(group)
+    )
+
+
+def _looks_like_target_listing(
+    item: dict[str, Any],
+) -> bool:
+    title = str(item.get("title") or "")
+    description = str(item.get("description") or "")
+    text = f"{title} {description[:1200]}"
+    return bool(_TARGET_LISTING_RE.search(text))
+
+
+def _iphone_identity(model_key: str) -> tuple[str, ...]:
+    """'iphone 15 pro 256gb' -> ('15', 'pro'): generation + variant."""
+    return tuple(
+        token
+        for token in model_key.split()[1:]
+        if not re.fullmatch(r"\d+(?:gb|tb)", token)
+    )
+
+
+def _description_mentions_other_iphone(
+    title_key: str,
+    description: str,
+) -> bool:
+    """True when free text also talks about a different iPhone model.
+
+    Typical: "Mozna vymena za iPhone 15 Pro".  In that case storage found in
+    the description is ambiguous, so only the title key is trusted.
+    """
+    own = _iphone_identity(title_key)
+
+    for match in re.finditer(
+        r"iphone\s*\S+(?:\s+(?:pro\s+max|pro|plus|mini|max))?",
+        description,
+        re.IGNORECASE,
+    ):
+        other_key = normalize_model(match.group(0))
+
+        if other_key and _iphone_identity(other_key) != own:
+            return True
+
+    return False
+
+
+def _normalize_item_model(item: dict[str, Any]) -> str | None:
+    """Prefer a richer model key when the detail description adds specs."""
+    title = str(item.get("title") or "").strip()
+    title_key = normalize_model(title)
+
+    description = _strip_spec_ranges(
+        str(item.get("description") or "")
+    ).strip()
+
+    if not description:
+        return title_key
+
+    combined_key = normalize_model(
+        f"{title} {description[:1800]}"
+    )
+
+    if combined_key is None:
+        return title_key
+
+    if title_key is None:
+        return combined_key
+
+    title_parts = title_key.split()
+    combined_parts = combined_key.split()
+
+    if title_key.startswith("iphone ") and _description_mentions_other_iphone(
+        title_key,
+        description,
+    ):
+        return title_key
+
+    if title_key.startswith("iphone "):
+        capacity_re = re.compile(r"^\d+(?:gb|tb)$")
+        title_variant = tuple(
+            token
+            for token in title_parts[2:]
+            if not capacity_re.fullmatch(token)
+        )
+        combined_variant = tuple(
+            token
+            for token in combined_parts[2:]
+            if not capacity_re.fullmatch(token)
+        )
+
+        # Free-form descriptions often mention a different iPhone as a
+        # trade/upgrade option. Never turn a base model into Pro/Pro Max/etc.
+        # solely because another variant appears in the description.
+        if title_variant != combined_variant:
+            return title_key
+
+    # Require the same product family before accepting description-derived
+    # detail. This prevents unrelated model names in free-form descriptions
+    # from changing an otherwise valid key.
+    prefix_len = 2
+    if title_key.startswith("iphone "):
+        prefix_len = min(3, len(title_parts))
+
+    if (
+        title_parts[:prefix_len]
+        != combined_parts[:prefix_len]
+    ):
+        return title_key
+
+    if len(combined_parts) > len(title_parts):
+        return combined_key
+
+    return title_key
+
+
+def assess_liquidity(
+    item: dict[str, Any],
+    model_key: str,
+    *,
+    pooled: bool = False,
+) -> LiquidityAssessment:
+    """Estimate resale liquidity from model family and data completeness.
+
+    This intentionally does *not* invent market prices or claim measured
+    sell-through. It is only a spam-reduction heuristic for deciding which
+    unknown models deserve a manual price request.
+    """
+    key = model_key.casefold()
+    reasons: list[str] = []
+    ram, storage = _ram_and_storage_present(key)
+    cpu = _has_cpu(key)
+    gpu = _has_gpu(key)
+
+    # pooled=True: the price will be asked for the whole PRICE GROUP, which
+    # ignores RAM/SSD of Windows laptops, so their absence costs nothing.
+    if pooled and not key.startswith(("iphone ", "macbook ")):
+        ram = storage = True
+
+    score = 30
+    complete = False
+
+    if key.startswith("iphone "):
+        score = 88
+        complete = storage
+        reasons.append("iPhone обычно ликвиднее среднего")
+        if storage:
+            score += 7
+        else:
+            score -= 30
+            reasons.append("не указана память iPhone")
+
+    elif key.startswith("macbook "):
+        score = 80
+        apple_silicon = bool(re.search(r"\bm[1-5]\b", key))
+        # Apple-silicon base configurations are defined by chip + SSD
+        # ("MacBook Air M1 256GB" is always 8 GB unless stated).
+        complete = cpu and storage and (ram or apple_silicon)
+        reasons.append("MacBook — приоритетная серия")
+        score += 5 if cpu else -15
+        score += 5 if ram else -10
+        score += 5 if storage else -10
+
+    else:
+        gaming = bool(re.search(
+            r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
+            r"katana|cyborg|raider|vector|stealth|alienware)\b",
+            key,
+        ))
+        premium_business = bool(re.search(
+            r"\b(?:thinkpad|latitude|elitebook|probook|xps|zbook)\b",
+            key,
+        ))
+        premium_consumer = bool(re.search(
+            r"\b(?:swift|zenbook|vivobook|yoga|ideapad)\b",
+            key,
+        ))
+
+        if gaming:
+            score = 72
+            complete = cpu and gpu and ram and storage
+            reasons.append("популярная игровая серия")
+            score += 5 if cpu else -12
+            score += 8 if gpu else -18
+        elif premium_business:
+            score = 58
+            complete = cpu and ram and storage
+            reasons.append("распространённая бизнес-линейка")
+            score += 7 if cpu else -12
+        elif premium_consumer:
+            score = 52
+            complete = cpu and ram and storage
+            reasons.append("известная массовая линейка")
+            score += 7 if cpu else -12
+        else:
+            score = 38
+            complete = cpu and ram and storage
+            reasons.append("ликвидность серии неочевидна")
+            score += 5 if cpu else -10
+
+        score += 5 if ram else -8
+        score += 5 if storage else -8
+
+    reviews = item.get("seller_reviews")
+    rating = item.get("seller_rating")
+
+    try:
+        if reviews is not None and int(reviews) >= 20:
+            score += 3
+            reasons.append("у продавца есть история")
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        if rating is not None and float(rating) < 95:
+            score -= 8
+            reasons.append("низкий рейтинг продавца")
+    except (TypeError, ValueError):
+        pass
+
+    flags = item.get("risk_flags") or []
+    if isinstance(flags, str):
+        flags = [flags]
+
+    score -= min(15, 3 * len(flags))
+    score = max(0, min(100, score))
+
+    if pooled:
+        complete = price_group_is_specific(key)
+
+    if not complete:
+        reasons.append("модель недостаточно точно определена")
+
+    tier = (
+        "high"
+        if score >= 75 and complete
+        else "medium"
+        if score >= 60 and complete
+        else "low"
+    )
+
+    return LiquidityAssessment(
+        score=score,
+        model_complete=complete,
+        tier=tier,
+        reasons=tuple(reasons),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Deal calculations
+# ---------------------------------------------------------------------------
+
+
+def calculate_selling_cost(
+    market_price: int,
+) -> int:
+    """
+    Calculate expected selling costs conservatively.
+
+    Variable costs are rounded UP so expected profit is not overstated.
+    """
+    if market_price < 0:
+        raise ValueError(
+            "market_price cannot be negative"
+        )
+
+    fixed = _as_non_negative_int(
+        config.DEFAULT_SELLING_COST_FIXED
+    )
+
+    rate = float(
+        config.DEFAULT_SELLING_COST_RATE
+    )
+
+    if rate < 0:
+        raise ValueError(
+            "DEFAULT_SELLING_COST_RATE cannot be negative"
+        )
+
+    variable = math.ceil(
+        market_price * rate
+    )
+
+    return fixed + variable
+
+
+def calculate_total_cost(
+    *,
+    item_price: int,
+    shipping_price: int,
+    platform_fee: int,
+) -> int:
+    if item_price < 0:
+        raise ValueError(
+            "item_price cannot be negative"
+        )
+
+    if shipping_price < 0:
+        raise ValueError(
+            "shipping_price cannot be negative"
+        )
+
+    if platform_fee < 0:
+        raise ValueError(
+            "platform_fee cannot be negative"
+        )
+
+    return (
+        item_price
+        + shipping_price
+        + platform_fee
+    )
+
+
+def calculate_fixed_deal(
+    item: dict[str, Any],
+    reference: ReferencePrice,
+) -> DealAnalysis:
+    """
+    Calculate profitability for an immediately purchasable offer.
+    """
+    db_id = int(item["id"])
+
+    buy_now_price = item.get(
+        "buy_now_price"
+    )
+
+    if buy_now_price is None:
+        raise ValueError(
+            "Fixed deal has no buy_now_price"
+        )
+
+    buy_now_price = int(
+        buy_now_price
+    )
+
+    shipping = _get_shipping_price(
+        item
+    )
+
+    platform_fee = _get_platform_fee(
+        item
+    )
+
+    total_cost = calculate_total_cost(
+        item_price=buy_now_price,
+        shipping_price=shipping,
+        platform_fee=platform_fee,
+    )
+
+    selling_cost = calculate_selling_cost(
+        reference.market_price
+    )
+
+    expected_profit = (
+        reference.market_price
+        - total_cost
+        - selling_cost
+    )
+
+    roi = (
+        expected_profit / total_cost
+        if total_cost > 0
+        else 0.0
+    )
+
+    checks = {
+        "within_max_total_cost": (
+            total_cost
+            <= reference.max_total_cost
+        ),
+        "minimum_profit": (
+            expected_profit
+            >= config.MIN_EXPECTED_PROFIT
+        ),
+        "minimum_roi": (
+            roi >= config.MIN_ROI
+        ),
+    }
+
+    is_interesting = all(
+        checks.values()
+    )
+
+    failed = [
+        name
+        for name, passed in checks.items()
+        if not passed
+    ]
+
+    if is_interesting:
+        reason = (
+            "Fixed-price offer passes cost, "
+            "profit and ROI thresholds."
+        )
+    else:
+        reason = (
+            "Fixed-price offer failed: "
+            + ", ".join(failed)
+        )
+
+    return DealAnalysis(
+        item_db_id=db_id,
+        model_key=reference.model_key,
+        total_cost=total_cost,
+        market_price=reference.market_price,
+        expected_profit=expected_profit,
+        roi=roi,
+        is_interesting=is_interesting,
+        reason=reason,
+    )
+
+
+def calculate_auction_current_total(
+    item: dict[str, Any],
+) -> int | None:
+    """
+    Calculate CURRENT auction acquisition cost.
+
+    This is NOT treated as the final purchase price.
+    It is used only to decide whether the auction is still worth watching.
+    """
+    auction_price = item.get(
+        "auction_price"
+    )
+
+    if auction_price is None:
+        return None
+
+    return calculate_total_cost(
+        item_price=int(auction_price),
+        shipping_price=_get_shipping_price(
+            item
+        ),
+        platform_fee=_get_platform_fee(
+            item
+        ),
+    )
+
+
+def auction_is_viable(
+    item: dict[str, Any],
+    reference: ReferencePrice,
+) -> bool:
+    """
+    Decide whether an auction should remain on the watch list.
+
+    The current bid is only a lower bound. It is never treated as a
+    guaranteed purchase price.
+    """
+    if item.get("ends_at") is None:
+        return False
+
+    current_total = (
+        calculate_auction_current_total(
+            item
+        )
+    )
+
+    if current_total is None:
+        return False
+
+    return (
+        current_total
+        <= reference.max_total_cost
+    )
+
+
+# ---------------------------------------------------------------------------
+# Classification / normalization
+# ---------------------------------------------------------------------------
+
+
+def _classify_item(
+    item: dict[str, Any],
+) -> ClassificationResult:
+    result = classify_listing(
+        item["title"],
+        item.get("description"),
+        item.get("condition"),
+    )
+
+    risk_flags = _apply_seller_risk(
+        item,
+        result.risk_flags,
+    )
+
+    if (
+        risk_flags
+        == result.risk_flags
+    ):
+        return result
+
+    return ClassificationResult(
+        decision=result.decision,
+        item_type=result.item_type,
+        risk_flags=risk_flags,
+        reason=result.reason,
+    )
+
+
+def _save_classification(
+    db_id: int,
+    classification: ClassificationResult,
+) -> None:
+    database.save_classification(
+        db_id,
+        classification.risk_flags,
+        classification.reason,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Price gates
+# ---------------------------------------------------------------------------
+
+
+def _fixed_below_minimum(
+    item: dict[str, Any],
+) -> bool:
+    listing_mode = item.get(
+        "listing_mode"
+    )
+
+    if listing_mode not in {
+        "fixed",
+        "both",
+    }:
+        return False
+
+    buy_now = item.get(
+        "buy_now_price"
+    )
+
+    if buy_now is None:
+        return False
+
+    return (
+        int(buy_now)
+        < config.MIN_LISTING_PRICE
+    )
+
+
+def _has_usable_fixed_price(
+    item: dict[str, Any],
+) -> bool:
+    buy_now = item.get("buy_now_price")
+
+    if buy_now is None:
+        return False
+
+    return int(buy_now) >= config.MIN_LISTING_PRICE
+
+
+def _auction_still_running(item: dict[str, Any]) -> bool:
+    if item.get("listing_mode") not in {"auction", "both"}:
+        return False
+
+    raw = item.get("ends_at")
+
+    if not isinstance(raw, str) or not raw:
+        return False
+
+    try:
+        ends = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+
+    if ends.tzinfo is None:
+        # Same rule as auction_watcher: Aukro times are Czech local time.
+        ends = ends.replace(tzinfo=ZoneInfo("Europe/Prague"))
+
+    return ends > datetime.now(timezone.utc)
+
+
+def _is_stale(item: dict[str, Any]) -> bool:
+    """Listing not seen by a scraper for STALE_LISTING_HOURS.
+
+    A running auction is never stale: an old lot is simply not on the
+    newest-first pages any more, yet it is still live until ends_at.
+    """
+    if _auction_still_running(item):
+        return False
+
+    hours = float(getattr(config, "STALE_LISTING_HOURS", 48))
+    raw = item.get("last_seen_at")
+
+    if not isinstance(raw, str) or not raw:
+        return False
+
+    try:
+        seen = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+
+    age = datetime.now(timezone.utc) - seen
+    return age.total_seconds() > hours * 3600
+
+
+def _has_auction(
+    item: dict[str, Any],
+) -> bool:
+    return (
+        item.get("listing_mode")
+        in {"auction", "both"}
+        and item.get("auction_price")
+        is not None
+    )
+
+
+def _worth_manual_review(
+    item: dict[str, Any],
+) -> bool:
+    """Gate Telegram manual reviews against spam.
+
+    A review only makes sense for a listing whose TITLE clearly names an
+    iPhone/laptop and whose price is relevant (fixed price >= minimum, or an
+    auction where the current bid is not final).
+    """
+    title = str(item.get("title") or "")
+
+    if not _STRONG_DEVICE_TITLE_RE.search(title):
+        return False
+
+    if _has_usable_fixed_price(item):
+        return True
+
+    return _has_auction(item)
+
+
+def _unknown_model_should_request_price(
+    item: dict[str, Any],
+    classification: ClassificationResult,
+    model_key: str,
+) -> bool:
+    """
+    Decide whether an unknown model should immediately ask for a
+    reference price.
+
+    Pure auctions are deliberately allowed regardless of their current
+    bid. A 1 CZK starting bid is not the final purchase price, and if we
+    ignored it here the database would have no reference price when the
+    auction later becomes interesting.
+    """
+    if classification.item_type != "device":
+        return False
+
+    # Requests are per price group (see notifier_bot), so completeness is
+    # judged on the group: "Legion 5 RTX 3060" without RAM/SSD in the title
+    # is still priceable.
+    liquidity = assess_liquidity(
+        item,
+        model_key,
+        pooled=True,
+    )
+
+    if (
+        not liquidity.model_complete
+        or liquidity.score
+        < config.MIN_LIQUIDITY_SCORE
+    ):
+        logger.info(
+            (
+                "Skipping manual price request db_id=%s model=%s "
+                "liquidity=%d complete=%s"
+            ),
+            item.get("id"),
+            model_key,
+            liquidity.score,
+            liquidity.model_complete,
+        )
+        return False
+
+    buy_now = item.get(
+        "buy_now_price"
+    )
+
+    if buy_now is not None:
+        return (
+            int(buy_now)
+            >= config.MIN_LISTING_PRICE
+        )
+
+    if _has_auction(item):
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Individual item processing
+# ---------------------------------------------------------------------------
+
+
+def process_item(
+    item: dict[str, Any],
+) -> None:
+    db_id = int(item["id"])
+
+    # ------------------------------------------------------------------
+    # 1. Stale listing (not seen for a long time -> probably sold/removed)
+    # ------------------------------------------------------------------
+
+    if _is_stale(item):
+        database.update_item_status(db_id, "ignored")
+        logger.debug("Item %d ignored: listing not seen recently", db_id)
+        return
+
+    # Broad marketplace pages can include unrelated promoted listings.
+    # This project is intentionally limited to iPhones and laptops, so do
+    # not send cars/furniture/etc. to manual review just because their model
+    # cannot be normalized.
+    if not _looks_like_target_listing(item):
+        database.update_item_status(
+            db_id,
+            "ignored",
+        )
+        logger.debug(
+            "Item %d ignored: outside target iPhone/laptop scope",
+            db_id,
+        )
+        return
+
+    # ------------------------------------------------------------------
+    # 2. Classifier
+    # ------------------------------------------------------------------
+
+    classification = _classify_item(
+        item
+    )
+
+    _save_classification(
+        db_id,
+        classification,
+    )
+
+    if classification.decision == "reject":
+        database.update_item_status(
+            db_id,
+            "ignored",
+        )
+
+        return
+
+    if (
+        classification.decision
+        == "manual_review"
+    ):
+        database.update_item_status(
+            db_id,
+            (
+                "manual_review"
+                if _worth_manual_review(item)
+                else "ignored"
+            ),
+        )
+
+        return
+
+    # ------------------------------------------------------------------
+    # 3. Model normalization
+    # ------------------------------------------------------------------
+
+    model_key = _normalize_item_model(item)
+
+    if model_key is None:
+        reason = (
+            classification.reason
+            + " Model could not be normalized reliably."
+        )
+
+        database.save_classification(
+            db_id,
+            classification.risk_flags,
+            reason,
+        )
+
+        database.update_item_status(
+            db_id,
+            (
+                "manual_review"
+                if _worth_manual_review(item)
+                else "ignored"
+            ),
+        )
+
+        return
+
+    database.set_normalized_model(
+        db_id,
+        model_key,
+    )
+
+    # ------------------------------------------------------------------
+    # 4. Reference price
+    # ------------------------------------------------------------------
+
+    reference = (
+        database.get_reference_price(
+            model_key
+        )
+    )
+
+    if reference is None:
+        # Without a known market price the listing price is the only
+        # signal, so the MIN_LISTING_PRICE gate applies here.
+        if _fixed_below_minimum(item) and not _has_auction(item):
+            database.update_item_status(db_id, "ignored")
+            return
+
+        database.register_unknown_model(
+            model_key,
+            item["title"],
+        )
+
+        if (
+            _unknown_model_should_request_price(
+                item,
+                classification,
+                model_key,
+            )
+        ):
+            database.update_item_status(
+                db_id,
+                "waiting_manual_price",
+            )
+        else:
+            database.update_item_status(
+                db_id,
+                "ignored",
+            )
+
+        return
+
+    # MIN_LISTING_PRICE describes which PRODUCTS are worth the effort.
+    # With a known price it is compared with the market value, not with
+    # the asking price: a cheap listing of a valuable model is exactly the
+    # interesting case (e.g. iPhone 13 Pro for 5 100 CZK).
+    if reference.market_price < config.MIN_LISTING_PRICE:
+        database.update_item_status(db_id, "ignored")
+        return
+
+    # ------------------------------------------------------------------
+    # 5. Fixed / Buy Now
+    # ------------------------------------------------------------------
+
+    if item.get("buy_now_price") is not None:
+        analysis = calculate_fixed_deal(
+            item,
+            reference,
+        )
+
+        if analysis.is_interesting:
+            database.update_item_status(
+                db_id,
+                "ready_to_notify",
+            )
+
+            logger.info(
+                (
+                    "Potential fixed deal db_id=%d "
+                    "model=%s cost=%d profit=%d ROI=%.2f%%"
+                ),
+                db_id,
+                model_key,
+                analysis.total_cost,
+                analysis.expected_profit,
+                analysis.roi * 100,
+            )
+
+            return
+
+    # ------------------------------------------------------------------
+    # 6. Auction
+    # ------------------------------------------------------------------
+
+    if _has_auction(
+        item
+    ):
+        if auction_is_viable(
+            item,
+            reference,
+        ):
+            database.update_item_status(
+                db_id,
+                "auction_watch",
+            )
+
+            logger.debug(
+                (
+                    "Auction db_id=%d added to watch list "
+                    "for model %s"
+                ),
+                db_id,
+                model_key,
+            )
+
+            return
+
+    # ------------------------------------------------------------------
+    # Nothing currently interesting
+    # ------------------------------------------------------------------
+
+    database.update_item_status(
+        db_id,
+        "ignored",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Engine cycle
+# ---------------------------------------------------------------------------
+
+
+def _park_failed_item(item: dict[str, Any]) -> None:
+    try:
+        db_id = int(item["id"])
+        database.save_classification(
+            db_id,
+            [],
+            "Analysis failed with an internal error; see logs.",
+        )
+        database.update_item_status(db_id, "ignored")
+    except Exception:
+        logger.exception(
+            "Could not park failed item db_id=%r",
+            item.get("id"),
+        )
+
+
+def process_pending_items() -> int:
+    items = (
+        database.get_unprocessed_items()
+    )
+
+    if not items:
+        return 0
+
+    logger.debug(
+        "Processing %d new item(s)",
+        len(items),
+    )
+
+    processed = 0
+
+    for item in items:
+        try:
+            process_item(
+                item
+            )
+
+        except sqlite3.OperationalError:
+            # Transient lock/IO problem: keep status "new" and retry.
+            logger.exception(
+                "Database error while analysing db_id=%r; will retry",
+                item.get("id"),
+            )
+
+        except Exception:
+            logger.exception(
+                (
+                    "Failed to analyse item "
+                    "db_id=%r platform=%r item_id=%r"
+                ),
+                item.get("id"),
+                item.get("platform"),
+                item.get("item_id"),
+            )
+
+            # A deterministic failure would otherwise be retried every
+            # 5-10 seconds forever.  Park the item; a price/text change
+            # from the scraper will reset it to "new" again.
+            _park_failed_item(item)
+
+        finally:
+            processed += 1
+
+    return processed
+
+
+def run_forever() -> None:
+    logger.info(
+        "Arbitrage engine started"
+    )
+
+    while True:
+        try:
+            process_pending_items()
+
+        except Exception:
+            logger.exception(
+                "Unexpected arbitrage engine cycle failure"
+            )
+
+        delay = random.uniform(
+            ENGINE_INTERVAL_MIN,
+            ENGINE_INTERVAL_MAX,
+        )
+
+        time.sleep(delay)
+
+
+def main() -> None:
+    config.configure_logging()
+    database.init_db()
+    run_forever()
+
+
+if __name__ == "__main__":
+    config.run_service(main)

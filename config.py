@@ -1,0 +1,712 @@
+from __future__ import annotations
+
+import logging
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
+
+class ConfigError(RuntimeError):
+    """Raised when application configuration is invalid."""
+
+
+def parse_int(
+    value: str | None,
+    default: int | None = None,
+    *,
+    name: str = "value",
+) -> int:
+    if value is None or not value.strip():
+        if default is None:
+            raise ConfigError(f"{name} is required")
+
+        return default
+
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ConfigError(
+            f"{name} must be an integer, got {value!r}"
+        ) from exc
+
+
+def parse_float(
+    value: str | None,
+    default: float | None = None,
+    *,
+    name: str = "value",
+) -> float:
+    if value is None or not value.strip():
+        if default is None:
+            raise ConfigError(f"{name} is required")
+
+        return default
+
+    normalized = value.strip().replace(",", ".")
+
+    try:
+        return float(normalized)
+    except ValueError as exc:
+        raise ConfigError(
+            f"{name} must be a number, got {value!r}"
+        ) from exc
+
+
+def parse_list(
+    value: str | None,
+    *,
+    separator: str = "|",
+) -> list[str]:
+    if value is None:
+        return []
+
+    return [
+        item.strip()
+        for item in value.split(separator)
+        if item.strip()
+    ]
+
+
+def parse_int_list(
+    value: str | None,
+    default: list[int] | None = None,
+    *,
+    separator: str = ",",
+    name: str = "value",
+) -> list[int]:
+    if value is None or not value.strip():
+        return list(default or [])
+
+    result: list[int] = []
+
+    for raw_item in value.split(separator):
+        raw_item = raw_item.strip()
+
+        if not raw_item:
+            continue
+
+        try:
+            number = int(raw_item)
+        except ValueError as exc:
+            raise ConfigError(
+                f"{name} must contain integers separated by "
+                f"{separator!r}, got {value!r}"
+            ) from exc
+
+        result.append(number)
+
+    return result
+
+
+def _optional_string(value: str | None) -> str | None:
+    if value is None:
+        return None
+
+    stripped = value.strip()
+
+    return stripped or None
+
+
+def _parse_optional_int(
+    value: str | None,
+    *,
+    name: str,
+) -> int | None:
+    if value is None or not value.strip():
+        return None
+
+    return parse_int(value, name=name)
+
+
+def _validate_http_urls(
+    urls: list[str],
+    *,
+    name: str,
+) -> None:
+    for url in urls:
+        if not url.startswith(("http://", "https://")):
+            raise ConfigError(
+                f"{name} contains invalid URL: {url!r}"
+            )
+
+
+def _validate_log_level(value: str) -> str:
+    normalized = value.strip().upper()
+
+    valid_levels = {
+        "CRITICAL",
+        "ERROR",
+        "WARNING",
+        "INFO",
+        "DEBUG",
+    }
+
+    if normalized not in valid_levels:
+        raise ConfigError(
+            f"LOG_LEVEL must be one of "
+            f"{', '.join(sorted(valid_levels))}, "
+            f"got {value!r}"
+        )
+
+    return normalized
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    database_path: str
+
+    telegram_bot_token: str | None
+    telegram_chat_id: int | None
+
+    aukro_urls: list[str]
+    bazos_urls: list[str]
+
+    scrape_interval_min: float
+    scrape_interval_max: float
+
+    detail_request_delay_min: float
+    detail_request_delay_max: float
+
+    min_listing_price: int
+
+    min_expected_profit: int
+    min_roi: float
+    low_seller_review_threshold: int
+    min_liquidity_score: int
+
+    default_platform_fee: int
+    default_selling_cost_fixed: int
+    default_selling_cost_rate: float
+
+    auction_notify_minutes: list[int]
+
+    http_timeout: float
+
+    log_level: str
+
+    price_lookup_enabled: bool = False
+    price_lookup_sources: tuple[str, ...] = ("heureka", "alza")
+    price_lookup_cache_hours: float = 24.0
+    similar_listing_days: int = 30
+    max_pages: int = 3
+    first_run_max_pages: int = 5
+    page_request_delay_min: float = 2.0
+    page_request_delay_max: float = 5.0
+
+    auto_prices_enabled: bool = True
+    market_builder_enabled: bool = True
+    market_refresh_hours: float = 24.0
+    market_sample_days: int = 30
+    market_min_samples: int = 5
+    market_price_percentile: int = 40
+    market_bazos_pages: int = 3
+    market_aukro_pages: int = 1
+    market_request_delay_min: float = 4.0
+    market_request_delay_max: float = 8.0
+    stale_listing_hours: float = 48.0
+
+    def validate(self) -> None:
+        if not self.database_path.strip():
+            raise ConfigError(
+                "DATABASE_PATH cannot be empty"
+            )
+
+        if self.scrape_interval_min <= 0:
+            raise ConfigError(
+                "SCRAPE_INTERVAL_MIN must be greater than 0"
+            )
+
+        if self.scrape_interval_max <= 0:
+            raise ConfigError(
+                "SCRAPE_INTERVAL_MAX must be greater than 0"
+            )
+
+        if self.scrape_interval_min > self.scrape_interval_max:
+            raise ConfigError(
+                "SCRAPE_INTERVAL_MIN cannot be greater than "
+                "SCRAPE_INTERVAL_MAX"
+            )
+
+        if self.detail_request_delay_min < 0:
+            raise ConfigError(
+                "DETAIL_REQUEST_DELAY_MIN cannot be negative"
+            )
+
+        if self.detail_request_delay_max < 0:
+            raise ConfigError(
+                "DETAIL_REQUEST_DELAY_MAX cannot be negative"
+            )
+
+        if (
+            self.detail_request_delay_min
+            > self.detail_request_delay_max
+        ):
+            raise ConfigError(
+                "DETAIL_REQUEST_DELAY_MIN cannot be greater than "
+                "DETAIL_REQUEST_DELAY_MAX"
+            )
+
+        if self.min_listing_price < 0:
+            raise ConfigError(
+                "MIN_LISTING_PRICE cannot be negative"
+            )
+
+        if self.min_expected_profit < 0:
+            raise ConfigError(
+                "MIN_EXPECTED_PROFIT cannot be negative"
+            )
+
+        if self.min_roi < 0:
+            raise ConfigError(
+                "MIN_ROI cannot be negative"
+            )
+
+        if self.low_seller_review_threshold < 0:
+            raise ConfigError(
+                "LOW_SELLER_REVIEW_THRESHOLD cannot be negative"
+            )
+
+        if not 0 <= self.min_liquidity_score <= 100:
+            raise ConfigError(
+                "MIN_LIQUIDITY_SCORE must be between 0 and 100"
+            )
+
+        if self.default_platform_fee < 0:
+            raise ConfigError(
+                "DEFAULT_PLATFORM_FEE cannot be negative"
+            )
+
+        if self.default_selling_cost_fixed < 0:
+            raise ConfigError(
+                "DEFAULT_SELLING_COST_FIXED cannot be negative"
+            )
+
+        if not 0 <= self.default_selling_cost_rate <= 1:
+            raise ConfigError(
+                "DEFAULT_SELLING_COST_RATE must be between "
+                "0 and 1"
+            )
+
+        if self.http_timeout <= 0:
+            raise ConfigError(
+                "HTTP_TIMEOUT must be greater than 0"
+            )
+
+        if self.price_lookup_cache_hours <= 0:
+            raise ConfigError(
+                "PRICE_LOOKUP_CACHE_HOURS must be greater than 0"
+            )
+
+        if not 1 <= self.max_pages <= 20:
+            raise ConfigError("MAX_PAGES must be between 1 and 20")
+
+        if not 1 <= self.first_run_max_pages <= 20:
+            raise ConfigError(
+                "FIRST_RUN_MAX_PAGES must be between 1 and 20"
+            )
+
+        if (
+            self.page_request_delay_min < 0
+            or self.page_request_delay_min > self.page_request_delay_max
+        ):
+            raise ConfigError(
+                "PAGE_REQUEST_DELAY_MIN/MAX must be >= 0 and MIN <= MAX"
+            )
+
+        if not 10 <= self.market_price_percentile <= 60:
+            raise ConfigError(
+                "MARKET_PRICE_PERCENTILE must be between 10 and 60"
+            )
+
+        if self.market_min_samples < 3:
+            raise ConfigError("MARKET_MIN_SAMPLES must be at least 3")
+
+        if self.market_refresh_hours <= 0 or self.market_sample_days <= 0:
+            raise ConfigError(
+                "MARKET_REFRESH_HOURS and MARKET_SAMPLE_DAYS must be > 0"
+            )
+
+        if not (1 <= self.market_bazos_pages <= 10 and 1 <= self.market_aukro_pages <= 10):
+            raise ConfigError("MARKET_*_PAGES must be between 1 and 10")
+
+        if (
+            self.market_request_delay_min < 0
+            or self.market_request_delay_min > self.market_request_delay_max
+        ):
+            raise ConfigError(
+                "MARKET_REQUEST_DELAY_MIN/MAX must be >= 0 and MIN <= MAX"
+            )
+
+        if self.stale_listing_hours <= 0:
+            raise ConfigError("STALE_LISTING_HOURS must be > 0")
+
+        if self.similar_listing_days <= 0:
+            raise ConfigError(
+                "SIMILAR_LISTING_DAYS must be greater than 0"
+            )
+
+        unknown_sources = set(self.price_lookup_sources) - {
+            "heureka",
+            "alza",
+        }
+        if unknown_sources:
+            raise ConfigError(
+                "PRICE_LOOKUP_SOURCES supports only heureka, alza; got "
+                f"{', '.join(sorted(unknown_sources))}"
+            )
+
+        if not self.auction_notify_minutes:
+            raise ConfigError(
+                "AUCTION_NOTIFY_MINUTES cannot be empty"
+            )
+
+        if any(
+            minute <= 0
+            for minute in self.auction_notify_minutes
+        ):
+            raise ConfigError(
+                "AUCTION_NOTIFY_MINUTES must contain only "
+                "positive integers"
+            )
+
+        _validate_http_urls(
+            self.aukro_urls,
+            name="AUKRO_URLS",
+        )
+        _validate_http_urls(
+            self.bazos_urls,
+            name="BAZOS_URLS",
+        )
+
+    def require_telegram(self) -> None:
+        if not self.telegram_bot_token:
+            raise ConfigError(
+                "TELEGRAM_BOT_TOKEN is required for "
+                "notifier_bot.py"
+            )
+
+        if self.telegram_chat_id is None:
+            raise ConfigError(
+                "TELEGRAM_CHAT_ID is required for "
+                "notifier_bot.py"
+            )
+
+
+def parse_bool(
+    value: str | None,
+    default: bool,
+    *,
+    name: str = "value",
+) -> bool:
+    if value is None or not value.strip():
+        return default
+
+    normalized = value.strip().lower()
+
+    if normalized in {"1", "true", "yes", "on", "ano"}:
+        return True
+
+    if normalized in {"0", "false", "no", "off", "ne"}:
+        return False
+
+    raise ConfigError(f"{name} must be true/false, got {value!r}")
+
+
+def load_settings() -> Settings:
+    settings = Settings(
+        database_path=os.getenv(
+            "DATABASE_PATH",
+            "market_arbitrage.db",
+        ),
+        telegram_bot_token=_optional_string(
+            os.getenv("TELEGRAM_BOT_TOKEN")
+        ),
+        telegram_chat_id=_parse_optional_int(
+            os.getenv("TELEGRAM_CHAT_ID"),
+            name="TELEGRAM_CHAT_ID",
+        ),
+        aukro_urls=parse_list(
+            os.getenv("AUKRO_URLS"),
+            separator="|",
+        ),
+        bazos_urls=parse_list(
+            os.getenv("BAZOS_URLS"),
+            separator="|",
+        ),
+        scrape_interval_min=parse_float(
+            os.getenv("SCRAPE_INTERVAL_MIN"),
+            45.0,
+            name="SCRAPE_INTERVAL_MIN",
+        ),
+        scrape_interval_max=parse_float(
+            os.getenv("SCRAPE_INTERVAL_MAX"),
+            90.0,
+            name="SCRAPE_INTERVAL_MAX",
+        ),
+        detail_request_delay_min=parse_float(
+            os.getenv("DETAIL_REQUEST_DELAY_MIN"),
+            1.0,
+            name="DETAIL_REQUEST_DELAY_MIN",
+        ),
+        detail_request_delay_max=parse_float(
+            os.getenv("DETAIL_REQUEST_DELAY_MAX"),
+            3.0,
+            name="DETAIL_REQUEST_DELAY_MAX",
+        ),
+        min_listing_price=parse_int(
+            os.getenv("MIN_LISTING_PRICE"),
+            10_000,
+            name="MIN_LISTING_PRICE",
+        ),
+        min_expected_profit=parse_int(
+            os.getenv("MIN_EXPECTED_PROFIT"),
+            1_500,
+            name="MIN_EXPECTED_PROFIT",
+        ),
+        min_roi=parse_float(
+            os.getenv("MIN_ROI"),
+            0.08,
+            name="MIN_ROI",
+        ),
+        low_seller_review_threshold=parse_int(
+            os.getenv("LOW_SELLER_REVIEW_THRESHOLD"),
+            3,
+            name="LOW_SELLER_REVIEW_THRESHOLD",
+        ),
+        min_liquidity_score=parse_int(
+            os.getenv("MIN_LIQUIDITY_SCORE"),
+            60,
+            name="MIN_LIQUIDITY_SCORE",
+        ),
+        default_platform_fee=parse_int(
+            os.getenv("DEFAULT_PLATFORM_FEE"),
+            0,
+            name="DEFAULT_PLATFORM_FEE",
+        ),
+        default_selling_cost_fixed=parse_int(
+            os.getenv("DEFAULT_SELLING_COST_FIXED"),
+            0,
+            name="DEFAULT_SELLING_COST_FIXED",
+        ),
+        default_selling_cost_rate=parse_float(
+            os.getenv("DEFAULT_SELLING_COST_RATE"),
+            0.0,
+            name="DEFAULT_SELLING_COST_RATE",
+        ),
+        auction_notify_minutes=parse_int_list(
+            os.getenv("AUCTION_NOTIFY_MINUTES"),
+            [60, 15, 5],
+            name="AUCTION_NOTIFY_MINUTES",
+        ),
+        http_timeout=parse_float(
+            os.getenv("HTTP_TIMEOUT"),
+            20.0,
+            name="HTTP_TIMEOUT",
+        ),
+        log_level=_validate_log_level(
+            os.getenv("LOG_LEVEL", "INFO")
+        ),
+        price_lookup_enabled=parse_bool(
+            os.getenv("PRICE_LOOKUP_ENABLED"),
+            False,
+            name="PRICE_LOOKUP_ENABLED",
+        ),
+        price_lookup_sources=tuple(
+            source.lower()
+            for source in parse_list(
+                os.getenv("PRICE_LOOKUP_SOURCES", "heureka,alza"),
+                separator=",",
+            )
+        ),
+        price_lookup_cache_hours=parse_float(
+            os.getenv("PRICE_LOOKUP_CACHE_HOURS"),
+            24.0,
+            name="PRICE_LOOKUP_CACHE_HOURS",
+        ),
+        similar_listing_days=parse_int(
+            os.getenv("SIMILAR_LISTING_DAYS"),
+            30,
+            name="SIMILAR_LISTING_DAYS",
+        ),
+        max_pages=parse_int(
+            os.getenv("MAX_PAGES"),
+            3,
+            name="MAX_PAGES",
+        ),
+        first_run_max_pages=parse_int(
+            os.getenv("FIRST_RUN_MAX_PAGES"),
+            5,
+            name="FIRST_RUN_MAX_PAGES",
+        ),
+        page_request_delay_min=parse_float(
+            os.getenv("PAGE_REQUEST_DELAY_MIN"),
+            2.0,
+            name="PAGE_REQUEST_DELAY_MIN",
+        ),
+        page_request_delay_max=parse_float(
+            os.getenv("PAGE_REQUEST_DELAY_MAX"),
+            5.0,
+            name="PAGE_REQUEST_DELAY_MAX",
+        ),
+        auto_prices_enabled=parse_bool(
+            os.getenv("AUTO_PRICES_ENABLED"), True, name="AUTO_PRICES_ENABLED"
+        ),
+        market_builder_enabled=parse_bool(
+            os.getenv("MARKET_BUILDER_ENABLED"),
+            True,
+            name="MARKET_BUILDER_ENABLED",
+        ),
+        market_refresh_hours=parse_float(
+            os.getenv("MARKET_REFRESH_HOURS"), 24.0, name="MARKET_REFRESH_HOURS"
+        ),
+        market_sample_days=parse_int(
+            os.getenv("MARKET_SAMPLE_DAYS"), 30, name="MARKET_SAMPLE_DAYS"
+        ),
+        market_min_samples=parse_int(
+            os.getenv("MARKET_MIN_SAMPLES"), 5, name="MARKET_MIN_SAMPLES"
+        ),
+        market_price_percentile=parse_int(
+            os.getenv("MARKET_PRICE_PERCENTILE"),
+            40,
+            name="MARKET_PRICE_PERCENTILE",
+        ),
+        market_bazos_pages=parse_int(
+            os.getenv("MARKET_BAZOS_PAGES"), 3, name="MARKET_BAZOS_PAGES"
+        ),
+        market_aukro_pages=parse_int(
+            os.getenv("MARKET_AUKRO_PAGES"), 1, name="MARKET_AUKRO_PAGES"
+        ),
+        market_request_delay_min=parse_float(
+            os.getenv("MARKET_REQUEST_DELAY_MIN"),
+            4.0,
+            name="MARKET_REQUEST_DELAY_MIN",
+        ),
+        market_request_delay_max=parse_float(
+            os.getenv("MARKET_REQUEST_DELAY_MAX"),
+            8.0,
+            name="MARKET_REQUEST_DELAY_MAX",
+        ),
+        stale_listing_hours=parse_float(
+            os.getenv("STALE_LISTING_HOURS"), 48.0, name="STALE_LISTING_HOURS"
+        ),
+    )
+
+    settings.validate()
+
+    return settings
+
+
+SETTINGS = load_settings()
+
+
+DATABASE_PATH = SETTINGS.database_path
+
+TELEGRAM_BOT_TOKEN = SETTINGS.telegram_bot_token
+TELEGRAM_CHAT_ID = SETTINGS.telegram_chat_id
+
+AUKRO_URLS = SETTINGS.aukro_urls
+BAZOS_URLS = SETTINGS.bazos_urls
+
+SCRAPE_INTERVAL_MIN = SETTINGS.scrape_interval_min
+SCRAPE_INTERVAL_MAX = SETTINGS.scrape_interval_max
+
+DETAIL_REQUEST_DELAY_MIN = (
+    SETTINGS.detail_request_delay_min
+)
+DETAIL_REQUEST_DELAY_MAX = (
+    SETTINGS.detail_request_delay_max
+)
+
+MIN_LISTING_PRICE = SETTINGS.min_listing_price
+
+MIN_EXPECTED_PROFIT = SETTINGS.min_expected_profit
+MIN_ROI = SETTINGS.min_roi
+LOW_SELLER_REVIEW_THRESHOLD = (
+    SETTINGS.low_seller_review_threshold
+)
+MIN_LIQUIDITY_SCORE = SETTINGS.min_liquidity_score
+
+DEFAULT_PLATFORM_FEE = SETTINGS.default_platform_fee
+DEFAULT_SELLING_COST_FIXED = (
+    SETTINGS.default_selling_cost_fixed
+)
+DEFAULT_SELLING_COST_RATE = (
+    SETTINGS.default_selling_cost_rate
+)
+
+AUCTION_NOTIFY_MINUTES = SETTINGS.auction_notify_minutes
+
+HTTP_TIMEOUT = SETTINGS.http_timeout
+
+LOG_LEVEL = SETTINGS.log_level
+
+PRICE_LOOKUP_ENABLED = SETTINGS.price_lookup_enabled
+PRICE_LOOKUP_SOURCES = list(SETTINGS.price_lookup_sources)
+PRICE_LOOKUP_CACHE_HOURS = SETTINGS.price_lookup_cache_hours
+SIMILAR_LISTING_DAYS = SETTINGS.similar_listing_days
+
+MAX_PAGES = SETTINGS.max_pages
+FIRST_RUN_MAX_PAGES = SETTINGS.first_run_max_pages
+PAGE_REQUEST_DELAY_MIN = SETTINGS.page_request_delay_min
+PAGE_REQUEST_DELAY_MAX = SETTINGS.page_request_delay_max
+
+AUTO_PRICES_ENABLED = SETTINGS.auto_prices_enabled
+MARKET_BUILDER_ENABLED = SETTINGS.market_builder_enabled
+MARKET_REFRESH_HOURS = SETTINGS.market_refresh_hours
+MARKET_SAMPLE_DAYS = SETTINGS.market_sample_days
+MARKET_MIN_SAMPLES = SETTINGS.market_min_samples
+MARKET_PRICE_PERCENTILE = SETTINGS.market_price_percentile
+MARKET_BAZOS_PAGES = SETTINGS.market_bazos_pages
+MARKET_AUKRO_PAGES = SETTINGS.market_aukro_pages
+MARKET_REQUEST_DELAY_MIN = SETTINGS.market_request_delay_min
+MARKET_REQUEST_DELAY_MAX = SETTINGS.market_request_delay_max
+STALE_LISTING_HOURS = SETTINGS.stale_listing_hours
+
+
+def require_telegram_config() -> None:
+    SETTINGS.require_telegram()
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=getattr(logging, LOG_LEVEL),
+        format=(
+            "%(asctime)s - %(levelname)s - "
+            "%(name)s - %(message)s"
+        ),
+    )
+
+
+def get_database_path() -> Path:
+    return Path(DATABASE_PATH)
+
+
+# Exit code (sysexits EX_CONFIG) used by child services for configuration
+# errors.  main.py does not restart a child that exits with it, because a
+# restart cannot fix a wrong .env and would only create a crash loop.
+EXIT_CONFIG_ERROR = 78
+
+
+def run_service(main: Callable[[], None]) -> None:
+    """Run a service entry point with predictable exit codes.
+
+    - Ctrl+C / SIGINT          -> exit 0 quietly (no traceback spam)
+    - ConfigError              -> exit 78, supervisor will not restart
+    - anything else            -> propagates (exit 1), supervisor restarts
+    """
+    import sys
+
+    try:
+        main()
+    except KeyboardInterrupt:
+        logging.getLogger(__name__).info("Interrupted; exiting")
+        sys.exit(0)
+    except ConfigError as exc:
+        logging.getLogger(__name__).error("Configuration error: %s", exc)
+        sys.exit(EXIT_CONFIG_ERROR)

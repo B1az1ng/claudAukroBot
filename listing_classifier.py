@@ -1,0 +1,798 @@
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable
+
+from contracts import ClassificationResult
+from normalizer import normalize_text
+
+
+# ---------------------------------------------------------------------------
+# Text helpers
+# ---------------------------------------------------------------------------
+
+def _strip_diacritics(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+
+    return "".join(
+        char
+        for char in decomposed
+        if not unicodedata.combining(char)
+    )
+
+
+def _fold_text(text: str | None) -> str:
+    """
+    Normalize text and remove Czech diacritics.
+
+    Matching is performed against this representation so:
+        nefunkční == nefunkcni
+        nabíječka == nabijecka
+    """
+    if not text:
+        return ""
+
+    normalized = normalize_text(text)
+
+    return normalize_text(
+        _strip_diacritics(normalized)
+    )
+
+
+def _matches_any(
+    text: str,
+    patterns: Iterable[str],
+) -> bool:
+    return any(
+        re.search(pattern, text)
+        for pattern in patterns
+    )
+
+
+def _find_matching_patterns(
+    text: str,
+    mapping: dict[str, tuple[str, ...]],
+) -> list[str]:
+    flags: list[str] = []
+
+    for flag, patterns in mapping.items():
+        if _matches_any(text, patterns):
+            flags.append(flag)
+
+    return flags
+
+
+def _deduplicate(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(values))
+
+
+# ---------------------------------------------------------------------------
+# Device detection
+# ---------------------------------------------------------------------------
+
+_DEVICE_MARKERS: tuple[str, ...] = (
+    r"\biphone\b",
+    r"\bmacbook\b",
+    r"\bnotebook\b",
+    r"\blaptop\b",
+    r"\bacer\b",
+    r"\blenovo\b",
+    r"\basus\b",
+    r"\bhp\b",
+    r"\bdell\b",
+    r"\bmsi\b",
+)
+
+
+def _looks_like_device(text: str) -> bool:
+    return _matches_any(
+        text,
+        _DEVICE_MARKERS,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Structured marketplace condition
+# ---------------------------------------------------------------------------
+
+_ALLOWED_CONDITIONS: frozenset[str] = frozenset(
+    {
+        "nove",
+        "rozbaleno",
+        "zanovni",
+        "pouzite",
+        "opravene",
+    }
+)
+
+
+def _classify_condition(
+    condition: str | None,
+) -> tuple[str | None, list[str]]:
+    """
+    Return:
+        ("reject" | "manual_review" | None, risk_flags)
+
+    Structured condition has higher confidence than free-form seller text.
+    """
+    folded = _fold_text(condition)
+
+    if not folded:
+        return None, []
+
+    if (
+        "nefunkcni" in folded
+        or "na dily" in folded
+        or "na nahradni dily" in folded
+    ):
+        return "reject", [
+            "condition_nonfunctional",
+        ]
+
+    if "poskozeno" in folded:
+        return "manual_review", [
+            "condition_damaged",
+        ]
+
+    if folded in _ALLOWED_CONDITIONS:
+        return None, []
+
+    return None, []
+
+
+# ---------------------------------------------------------------------------
+# Accessory detection
+# ---------------------------------------------------------------------------
+
+_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
+    # Explicit "only box".
+    # "iPhone 13, jen krabice chybi" is a normal phone -> negative lookahead.
+    r"\b(?:pouze|jen|samotna|prazdna)\s+"
+    r"(?:originalni\s+)?"
+    r"(?:krabicka|krabice)\b"
+    r"(?!\s+(?:chybi|neni|nemam|neprilozena|nedodavam))",
+
+    r"\bbez\s+telefonu\s+"
+    r"(?:pouze|jen)\s+"
+    r"(?:originalni\s+)?"
+    r"(?:krabicka|krabice)\b",
+
+    r"\bbez\s+notebooku\s+"
+    r"(?:pouze|jen)\s+"
+    r"(?:originalni\s+)?"
+    r"(?:krabicka|krabice)\b",
+
+    # Box belonging to something.
+    r"\b(?:originalni\s+)?"
+    r"(?:krabicka|krabice)\s+od\b",
+
+    # Explicit "only accessory".
+    r"\b(?:pouze|jen)\s+"
+    r"(?:originalni\s+)?"
+    r"(?:nabijecka|adapter|obal|kryt|pouzdro|"
+    r"display|displej|baterie)\b",
+)
+
+
+_ACCESSORY_PREFIX_PATTERNS: tuple[str, ...] = (
+    # The listing subject itself is an accessory/part/packaging:
+    #   "Krabice iPhone 13 Pro", "Nabijecka MacBook 61W USB-C",
+    #   "Adapter Lenovo 135W", "Displej iPhone 12".
+    # A device listing mentioning an accessory later in the title
+    # ("iPhone 15 Pro + originalni krabicka") never matches because the
+    # pattern is anchored to the beginning of the title.
+    r"^(?:(?:apple|lenovo|hp|dell|asus|acer|msi)\s+)?"
+    r"(?:(?:nova|novy|nove|originalni|orig|puvodni|usb-c|magsafe|"
+    r"ceska|cesky|cz|sk|anglicka|kompatibilni|nahradni|ochranne|"
+    r"ochranny|tvrzene|flipove|silikonove|\d{1,3}x|\d{1,3}w)\s+){0,4}"
+    r"(?:krabicka|krabice|nabijecka|nabijacka|adapter|obal|kryt|"
+    r"pouzdro|display|displej|baterie|zdroj|klavesnice|"
+    r"zakladni\s+deska|panty|pant|chladic|ventilator|konektor|kabel|"
+    r"dokovaci\s+stanice|dock|brasna|batoh|sklo|folie)\b"
+    r"(?!\s*(?:\+|a\s|s\s|vcetne))",
+
+    # Listings whose actual subject starts with an accessory.
+    r"^(?:originalni\s+)?"
+    r"(?:nabijecka|adapter|obal|kryt|pouzdro|"
+    r"display|displej|baterie)"
+    r"\s+(?:pro|na)\b",
+
+    r"^(?:nova|novy|nove\s+)?"
+    r"(?:originalni\s+)?"
+    r"(?:nabijecka|adapter|obal|kryt|pouzdro|"
+    r"display|displej|baterie)"
+    r"\s+(?:pro|na)\b",
+
+    # Common accessory titles contain power/connector/brand qualifiers
+    # before the actual accessory noun, e.g.
+    # "Apple 96W USB-C originalni nabijecka pro MacBook Pro".
+    r"^(?:(?:apple|lenovo|hp|dell|asus|acer|msi)\s+)?"
+    r"(?:(?:originalni|usb-c|magsafe|\d{1,3}w)\s+){0,4}"
+    r"(?:nabijecka|adapter|obal|kryt|pouzdro|"
+    r"display|displej|baterie)\b"
+    r".{0,100}\b(?:pro|na)\b",
+)
+
+
+_DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
+    r"\bprodavam\s+pouze\s+"
+    r"(?:originalni\s+)?"
+    r"(?:krabicku|krabici|nabijecku|adapter|"
+    r"obal|kryt|pouzdro|display|displej|baterii)\b",
+
+    r"\bpredmetem\s+prodeje\s+je\s+pouze\s+"
+    r"(?:originalni\s+)?"
+    r"(?:krabicka|krabice|nabijecka|adapter|"
+    r"obal|kryt|pouzdro|display|displej|baterie)\b",
+
+    r"\btelefon\s+neni\s+soucasti\s+prodeje\b",
+    r"\bnotebook\s+neni\s+soucasti\s+prodeje\b",
+)
+
+
+# "PRODÁNO", "PRODÁNOiPhone 13..." (glued), "rezervováno do 27.9."
+_SOLD_OR_RESERVED_RE = re.compile(
+    r"^\W*prodano|\bprodano\b|\brezervovano\b|\brezervace\b"
+)
+
+# "MacBook Air ... - oprava LCD displeje", "Opravy iPhone"
+_SERVICE_AD_RE = re.compile(r"\boprav[ay]\b|\bservis\s+(?:iphone|macbook|notebook)")
+
+_WANTED_AD_RE = re.compile(
+    r"^(?:\W*)(?:koupim|koupime|kupim|shanim|sham|poptavam|"
+    r"vykoupim|vykoupime|vykup|vymenim\s+za|"
+    # "Hledam noveho majitele / kupce" is a SELLING advert.
+    r"hledam(?!\s+(?:noveho\s+)?(?:majitel\w*|kupc\w*|zajemc\w*|domov\w*)))\b"
+)
+
+
+def _is_accessory_only(
+    title: str,
+    description: str,
+) -> bool:
+    if _matches_any(
+        title,
+        _ACCESSORY_ONLY_PATTERNS,
+    ):
+        return True
+
+    if _matches_any(
+        title,
+        _ACCESSORY_PREFIX_PATTERNS,
+    ):
+        return True
+
+    if _matches_any(
+        description,
+        _DESCRIPTION_ACCESSORY_ONLY_PATTERNS,
+    ):
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Locks / security
+# ---------------------------------------------------------------------------
+
+_ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
+    r"\bicloud\s+locked\b",
+    r"\bicloud\s+lock\b",
+    r"\bactivation\s+lock\b",
+    r"\bblokovany\s+icloud\b",
+    r"\bicloud\s+blokovany\b",
+    r"\bzamceny\s+icloud\b",
+)
+
+
+# "bez iCloud locku", "neni icloud lock", "MDM free", "bez MDM" describe a
+# clean device. They are removed before lock detection.
+_NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
+    r"\b(?:bez|neni|nema|zadny|zadna|zadne|no|not|non)\s+"
+    r"(?:(?:na|v|ve)\s+)?"
+    r"(?:icloud\w*|activation|aktivacni|mdm|bios\w*|remote\s+management)"
+    r"(?:\s+(?:lock\w*|zamk\w*|zamek|heslo|hesla|password))?",
+    r"\b(?:icloud|mdm|bios)\s+(?:lock\s+)?"
+    r"(?:free|volny|ciste|cisty|odhlasen\w*|neni|nema|zadny)\b",
+    r"\b(?:odhlaseny|odhlasen)\s+(?:z\s+)?icloud\w*",
+)
+
+
+def _remove_negated_locks(text: str) -> str:
+    result = text
+
+    for pattern in _NEGATED_LOCK_PATTERNS:
+        result = re.sub(pattern, " ", result)
+
+    return re.sub(r"\s+", " ", result).strip()
+
+
+_MDM_PATTERNS: tuple[str, ...] = (
+    r"\bmdm\b",
+    r"\bremote\s+management\b",
+    r"\bmobile\s+device\s+management\b",
+)
+
+
+_BIOS_LOCK_PATTERNS: tuple[str, ...] = (
+    r"\bbios\s+password\b",
+    r"\bbios\s+heslo\b",
+    r"\bheslo\s+do\s+biosu\b",
+    r"\bzamceny\s+bios\b",
+)
+
+
+# ---------------------------------------------------------------------------
+# Risk flags
+# ---------------------------------------------------------------------------
+
+_RISK_PATTERNS: dict[str, tuple[str, ...]] = {
+    "untested": (
+        r"\bnezkouseno\b",
+        r"\bneotestovano\b",
+        r"\bfunkcnost\s+neznama\b",
+        r"\bnetestovano\b",
+    ),
+    "no_warranty": (
+        r"\bbez\s+zaruky\b",
+    ),
+    "no_charger": (
+        r"\bbez\s+nabijecky\b",
+        r"\bbez\s+adapteru\b",
+    ),
+    "cracked": (
+        r"\bprasklina\b",
+        r"\bpraskle\s+sklo\b",
+        r"\bpraskly\s+displej\b",
+        r"\bpraskly\s+display\b",
+    ),
+    "face_id_broken": (
+        r"\bface\s*id\s+nefunguje\b",
+        r"\bface\s*id\s+nefunkcni\b",
+        r"\bnefunguje\s+face\s*id\b",
+        r"\bnefunkcni\s+face\s*id\b",
+    ),
+    "touch_id_broken": (
+        r"\btouch\s*id\s+nefunguje\b",
+        r"\btouch\s*id\s+nefunkcni\b",
+        r"\bnefunguje\s+touch\s*id\b",
+        r"\bnefunkcni\s+touch\s*id\b",
+    ),
+    "missing_ssd": (
+        r"\bchybi\s+ssd\b",
+        r"\bbez\s+ssd\b",
+    ),
+    "missing_ram": (
+        r"\bchybi\s+ram\b",
+        r"\bbez\s+ram\b",
+    ),
+    "service_battery": (
+        r"\bservice\s+battery\b",
+        r"\bbaterie\s+servis\b",
+        r"\bservis\s+baterie\b",
+    ),
+}
+
+
+# Functional defects worth manual inspection rather than automatic rejection.
+
+_MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
+    str,
+    tuple[str, ...],
+] = {
+    "face_id_broken": _RISK_PATTERNS[
+        "face_id_broken"
+    ],
+    "touch_id_broken": _RISK_PATTERNS[
+        "touch_id_broken"
+    ],
+    "missing_ssd": _RISK_PATTERNS[
+        "missing_ssd"
+    ],
+    "missing_ram": _RISK_PATTERNS[
+        "missing_ram"
+    ],
+    "camera_issue": (
+        r"\bkamera\s+nefunguje\b",
+        r"\bnefunguje\s+kamera\b",
+        r"\bnefunkcni\s+kamera\b",
+    ),
+    "keyboard_issue": (
+        r"\bklavesnice\s+nefunguje\b",
+        r"\bnefunguje\s+klavesnice\b",
+        r"\bnefunkcni\s+klavesnice\b",
+    ),
+    "display_issue": (
+        r"\bdisplej\s+nefunguje\b",
+        r"\bdisplay\s+nefunguje\b",
+        r"\bnefunguje\s+displej\b",
+        r"\bnefunguje\s+display\b",
+    ),
+    "wifi_issue": (
+        r"\bwifi\s+nefunguje\b",
+        r"\bwi-fi\s+nefunguje\b",
+        r"\bnefunguje\s+wifi\b",
+    ),
+    "audio_issue": (
+        r"\b(?:reproduktor|mikrofon|sluchatko)\s+nefunguje\b",
+        r"\bnefunguje\s+(?:reproduktor|mikrofon|sluchatko)\b",
+        r"\bnefunkcni\s+(?:reproduktor|mikrofon|sluchatko)\b",
+    ),
+    "button_or_port_issue": (
+        r"\b(?:tlacitko|touchpad|trackpad|bluetooth|nabijeni|"
+        r"konektor|sim|true\s*tone|vibrace)\s+nefunguje\b",
+        r"\bnefunguje\s+(?:tlacitko|touchpad|trackpad|bluetooth|"
+        r"nabijeni|konektor|sim|true\s*tone|vibrace)\b",
+    ),
+    "usb_issue": (
+        r"\busb\s+(?:port\s+)?nefunguje\b",
+        r"\bnefunguje\s+usb\b",
+    ),
+}
+
+
+# External/accessory failure should not make the whole device "parts".
+
+_NON_DEVICE_FAILURE_PATTERNS: tuple[str, ...] = (
+    r"\bnabijecka\s+nefunguje\b",
+    r"\bnefunguje\s+nabijecka\b",
+    r"\bnefunkcni\s+nabijecka\b",
+    r"\badapter\s+nefunguje\b",
+    r"\bnefunguje\s+adapter\b",
+    r"\bnefunkcni\s+adapter\b",
+)
+
+
+# ---------------------------------------------------------------------------
+# Parts / entire-device failure
+# ---------------------------------------------------------------------------
+
+_PARTS_PATTERNS: tuple[str, ...] = (
+    r"\bna\s+nahradni\s+dily\b",
+    r"\bnahradni\s+dily\b",
+    r"\bna\s+dily\b",
+    r"\bdonor\b",
+    r"\bna\s+rozebrani\b",
+    r"\bzcela\s+nefunkcni\b",
+)
+
+
+_COMPONENT_FAILURE_REMOVE_PATTERNS: tuple[str, ...] = (
+    *_NON_DEVICE_FAILURE_PATTERNS,
+    *(
+        pattern
+        for patterns in _MANUAL_FUNCTIONAL_DEFECT_PATTERNS.values()
+        for pattern in patterns
+    ),
+)
+
+
+def _remove_known_component_failures(
+    text: str,
+) -> str:
+    result = text
+
+    for pattern in _COMPONENT_FAILURE_REMOVE_PATTERNS:
+        result = re.sub(
+            pattern,
+            " ",
+            result,
+        )
+
+    return re.sub(
+        r"\s+",
+        " ",
+        result,
+    ).strip()
+
+
+def _is_entire_device_nonfunctional(
+    text: str,
+) -> bool:
+    if _matches_any(
+        text,
+        _PARTS_PATTERNS,
+    ):
+        return True
+
+    cleaned = _remove_known_component_failures(
+        text
+    )
+
+    # Generic wording remains a hard reject only if it was not merely
+    # describing a known component defect.
+    if re.search(
+        r"\bnefunkcni\b",
+        cleaned,
+    ):
+        return True
+
+    if re.search(
+        r"\bnefunguje\b",
+        cleaned,
+    ):
+        return True
+
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Classification
+# ---------------------------------------------------------------------------
+
+def classify_listing(
+    title: str,
+    description: str | None = None,
+    condition: str | None = None,
+) -> ClassificationResult:
+    """
+    Classify a marketplace listing.
+
+    Priority:
+        1. structured condition;
+        2. accessory-only detection;
+        3. security locks;
+        4. explicit component defects;
+        5. entire-device nonfunctional / parts wording;
+        6. risk flags;
+        7. accept.
+
+    The classifier intentionally does not use seller rating/history.
+    """
+    if not isinstance(title, str):
+        raise TypeError(
+            "title must be a string"
+        )
+
+    if not title.strip():
+        raise ValueError(
+            "title must not be empty"
+        )
+
+    if description is not None and not isinstance(
+        description,
+        str,
+    ):
+        raise TypeError(
+            "description must be a string or None"
+        )
+
+    if condition is not None and not isinstance(
+        condition,
+        str,
+    ):
+        raise TypeError(
+            "condition must be a string or None"
+        )
+
+    title_text = _fold_text(title)
+    description_text = _fold_text(description)
+
+    combined_text = " ".join(
+        part
+        for part in (
+            title_text,
+            description_text,
+        )
+        if part
+    )
+
+    item_type = (
+        "device"
+        if _looks_like_device(title_text)
+        else "unknown"
+    )
+
+    risk_flags = _find_matching_patterns(
+        combined_text,
+        _RISK_PATTERNS,
+    )
+
+    # ------------------------------------------------------------------
+    # Structured marketplace condition
+    # ------------------------------------------------------------------
+
+    condition_decision, condition_flags = (
+        _classify_condition(condition)
+    )
+
+    risk_flags.extend(condition_flags)
+
+    if condition_decision == "reject":
+        return ClassificationResult(
+            decision="reject",
+            item_type="parts",
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "Structured marketplace condition "
+                "marks the item as non-functional "
+                "or intended for parts."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # "Wanted" adverts: somebody wants to BUY (Bazos "Koupím iPhone 15").
+    # Their price is an offer to pay, not an item for sale.
+    # ------------------------------------------------------------------
+
+    if _SOLD_OR_RESERVED_RE.search(title_text):
+        return ClassificationResult(
+            decision="reject",
+            item_type="unknown",
+            risk_flags=_deduplicate(risk_flags),
+            reason="The seller marked the advert as sold or reserved.",
+        )
+
+    if _SERVICE_AD_RE.search(title_text):
+        return ClassificationResult(
+            decision="reject",
+            item_type="unknown",
+            risk_flags=_deduplicate(risk_flags),
+            reason="The advert offers a repair service, not a device.",
+        )
+
+    if _WANTED_AD_RE.search(title_text):
+        return ClassificationResult(
+            decision="reject",
+            item_type="unknown",
+            risk_flags=_deduplicate(risk_flags),
+            reason="The advert wants to buy/buy back a device, it sells nothing.",
+        )
+
+    # ------------------------------------------------------------------
+    # Accessory-only listing
+    # ------------------------------------------------------------------
+
+    if _is_accessory_only(
+        title_text,
+        description_text,
+    ):
+        return ClassificationResult(
+            decision="reject",
+            item_type="accessory",
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "The listing appears to sell only "
+                "an accessory or packaging, not "
+                "the device itself."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Security locks
+    # ------------------------------------------------------------------
+
+    lock_text = _remove_negated_locks(combined_text)
+
+    if _matches_any(
+        lock_text,
+        _ICLOUD_LOCK_PATTERNS,
+    ):
+        risk_flags.append(
+            "icloud_lock"
+        )
+
+        return ClassificationResult(
+            decision="reject",
+            item_type=item_type,
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "The listing indicates an "
+                "iCloud/Activation Lock."
+            ),
+        )
+
+    mdm_detected = _matches_any(
+        lock_text,
+        _MDM_PATTERNS,
+    )
+
+    bios_lock_detected = _matches_any(
+        lock_text,
+        _BIOS_LOCK_PATTERNS,
+    )
+
+    if mdm_detected:
+        risk_flags.append("mdm")
+
+    if bios_lock_detected:
+        risk_flags.append("bios_lock")
+
+    if mdm_detected or bios_lock_detected:
+        return ClassificationResult(
+            decision="manual_review",
+            item_type=item_type,
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "The listing contains a device-management "
+                "or firmware lock that requires manual review."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Explicit component defects
+    # ------------------------------------------------------------------
+
+    manual_defect_flags = _find_matching_patterns(
+        combined_text,
+        _MANUAL_FUNCTIONAL_DEFECT_PATTERNS,
+    )
+
+    if manual_defect_flags:
+        risk_flags.extend(
+            manual_defect_flags
+        )
+
+        return ClassificationResult(
+            decision="manual_review",
+            item_type=item_type,
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "The listing describes a significant "
+                "component or functional defect."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Parts / entire device nonfunctional
+    # ------------------------------------------------------------------
+
+    if _is_entire_device_nonfunctional(
+        combined_text
+    ):
+        return ClassificationResult(
+            decision="reject",
+            item_type="parts",
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "The listing indicates that the "
+                "device is non-functional or intended "
+                "for parts."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Structured damaged condition
+    # ------------------------------------------------------------------
+
+    if condition_decision == "manual_review":
+        return ClassificationResult(
+            decision="manual_review",
+            item_type=item_type,
+            risk_flags=_deduplicate(
+                risk_flags
+            ),
+            reason=(
+                "Structured marketplace condition marks "
+                "the item as damaged."
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Ordinary listing
+    # ------------------------------------------------------------------
+
+    return ClassificationResult(
+        decision="accept",
+        item_type=item_type,
+        risk_flags=_deduplicate(
+            risk_flags
+        ),
+        reason=(
+            "No hard rejection rule or major "
+            "functional defect was detected."
+        ),
+    )

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+
+# Parser/notifier unit tests do not perform real HTTP or Telegram I/O.  Keep
+# collection working in minimal CI environments where optional runtime
+# dependencies have not been installed yet.  When the real packages are
+# installed these fallbacks are not used.
+try:
+    import curl_cffi  # noqa: F401
+except ModuleNotFoundError:
+    curl_module = types.ModuleType("curl_cffi")
+    requests_module = types.ModuleType("curl_cffi.requests")
+    exceptions_module = types.ModuleType("curl_cffi.requests.exceptions")
+
+    class RequestException(Exception):
+        pass
+
+    class Session:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def get(self, *args: object, **kwargs: object) -> object:
+            raise RuntimeError("curl_cffi is not installed in this test environment")
+
+        def close(self) -> None:
+            pass
+
+    requests_module.Session = Session  # type: ignore[attr-defined]
+    requests_module.exceptions = exceptions_module  # type: ignore[attr-defined]
+    exceptions_module.RequestException = RequestException  # type: ignore[attr-defined]
+    curl_module.requests = requests_module  # type: ignore[attr-defined]
+
+    sys.modules["curl_cffi"] = curl_module
+    sys.modules["curl_cffi.requests"] = requests_module
+    sys.modules["curl_cffi.requests.exceptions"] = exceptions_module
+
+try:
+    import telebot  # noqa: F401
+except ModuleNotFoundError:
+    telebot_module = types.ModuleType("telebot")
+    telebot_types_module = types.ModuleType("telebot.types")
+
+    class Message:
+        pass
+
+    class InlineKeyboardButton:
+        def __init__(self, text: str, url: str | None = None, **kwargs: object) -> None:
+            self.text = text
+            self.url = url
+
+    class InlineKeyboardMarkup:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.keyboard: list[list[InlineKeyboardButton]] = []
+
+        def add(self, *buttons: InlineKeyboardButton) -> None:
+            self.keyboard.append(list(buttons))
+
+    class TeleBot:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+    telebot_types_module.Message = Message  # type: ignore[attr-defined]
+    telebot_types_module.InlineKeyboardButton = InlineKeyboardButton  # type: ignore[attr-defined]
+    telebot_types_module.InlineKeyboardMarkup = InlineKeyboardMarkup  # type: ignore[attr-defined]
+    telebot_module.TeleBot = TeleBot  # type: ignore[attr-defined]
+    telebot_module.types = telebot_types_module  # type: ignore[attr-defined]
+
+    sys.modules["telebot"] = telebot_module
+    sys.modules["telebot.types"] = telebot_types_module
+
+
+import database
+
+
+@pytest.fixture
+def temp_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    """Give every DB test its own isolated SQLite database."""
+    monkeypatch.chdir(tmp_path)
+
+    db_path = tmp_path / "test_market_arbitrage.db"
+
+    monkeypatch.setattr(
+        database.config,
+        "DATABASE_PATH",
+        str(db_path),
+    )
+    monkeypatch.setattr(
+        database,
+        "DEFAULT_SEED_FILE",
+        tmp_path / "manual_prices.json",
+    )
+
+    database.init_db()
+
+    return db_path
+
+
+@pytest.fixture(autouse=True)
+def _no_external_price_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never contact Heureka/Alza, whatever the local .env says."""
+    import config
+
+    monkeypatch.setattr(config, "PRICE_LOOKUP_ENABLED", False, raising=False)
