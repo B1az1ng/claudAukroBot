@@ -211,6 +211,20 @@ class Settings:
     market_request_delay_max: float = 8.0
     stale_listing_hours: float = 48.0
 
+    # Quiet mode: only priced deals and auction reminders reach Telegram.
+    # "Manual review" adverts (defects, locks, unknown models) and
+    # "need a price for this model" requests ask the user to act, so they
+    # are opt-in.
+    manual_review_notifications: bool = False
+    manual_price_requests: bool = False
+    # A fixed price below this share of the market price is treated as a
+    # scam/broken/replica bait rather than a deal (0 disables the check).
+    suspicious_price_ratio: float = 0.5
+    # The scrapers store a listing first and load its detail page (the
+    # description) a moment later.  The engine waits for the description at
+    # most this long, so "iCloud lock"/"nefunkční" in the text are not missed.
+    detail_wait_minutes: float = 15.0
+
     def validate(self) -> None:
         if not self.database_path.strip():
             raise ConfigError(
@@ -345,6 +359,14 @@ class Settings:
 
         if self.stale_listing_hours <= 0:
             raise ConfigError("STALE_LISTING_HOURS must be > 0")
+
+        if not 0 <= self.suspicious_price_ratio < 1:
+            raise ConfigError(
+                "SUSPICIOUS_PRICE_RATIO must be >= 0 and < 1"
+            )
+
+        if self.detail_wait_minutes < 0:
+            raise ConfigError("DETAIL_WAIT_MINUTES cannot be negative")
 
         if self.similar_listing_days <= 0:
             raise ConfigError(
@@ -595,6 +617,26 @@ def load_settings() -> Settings:
         stale_listing_hours=parse_float(
             os.getenv("STALE_LISTING_HOURS"), 48.0, name="STALE_LISTING_HOURS"
         ),
+        manual_review_notifications=parse_bool(
+            os.getenv("MANUAL_REVIEW_NOTIFICATIONS"),
+            False,
+            name="MANUAL_REVIEW_NOTIFICATIONS",
+        ),
+        manual_price_requests=parse_bool(
+            os.getenv("MANUAL_PRICE_REQUESTS"),
+            False,
+            name="MANUAL_PRICE_REQUESTS",
+        ),
+        suspicious_price_ratio=parse_float(
+            os.getenv("SUSPICIOUS_PRICE_RATIO"),
+            0.5,
+            name="SUSPICIOUS_PRICE_RATIO",
+        ),
+        detail_wait_minutes=parse_float(
+            os.getenv("DETAIL_WAIT_MINUTES"),
+            15.0,
+            name="DETAIL_WAIT_MINUTES",
+        ),
     )
 
     settings.validate()
@@ -667,6 +709,11 @@ MARKET_AUKRO_PAGES = SETTINGS.market_aukro_pages
 MARKET_REQUEST_DELAY_MIN = SETTINGS.market_request_delay_min
 MARKET_REQUEST_DELAY_MAX = SETTINGS.market_request_delay_max
 STALE_LISTING_HOURS = SETTINGS.stale_listing_hours
+
+MANUAL_REVIEW_NOTIFICATIONS = SETTINGS.manual_review_notifications
+MANUAL_PRICE_REQUESTS = SETTINGS.manual_price_requests
+SUSPICIOUS_PRICE_RATIO = SETTINGS.suspicious_price_ratio
+DETAIL_WAIT_MINUTES = SETTINGS.detail_wait_minutes
 
 
 def require_telegram_config() -> None:

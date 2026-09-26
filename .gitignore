@@ -8,6 +8,7 @@ env/
 # Secrets and local environment
 .env
 .env.*
+!.env.example
 
 # Local prices and search settings
 manual_prices.json

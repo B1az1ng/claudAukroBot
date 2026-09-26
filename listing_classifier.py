@@ -241,9 +241,26 @@ _SERVICE_AD_RE = re.compile(r"\boprav[ay]\b|\bservis\s+(?:iphone|macbook|noteboo
 
 _WANTED_AD_RE = re.compile(
     r"^(?:\W*)(?:koupim|koupime|kupim|shanim|sham|poptavam|"
-    r"vykoupim|vykoupime|vykup|vymenim\s+za|"
+    r"vykoupim|vykoupime|vykup|vymenim|vymena|"
     # "Hledam noveho majitele / kupce" is a SELLING advert.
     r"hledam(?!\s+(?:noveho\s+)?(?:majitel\w*|kupc\w*|zajemc\w*|domov\w*)))\b"
+)
+
+
+# Rental offers are not items for sale.
+_RENTAL_AD_RE = re.compile(r"\b(?:pronajem|pronajmu|zapujcim|pujcovna)\b")
+
+# Clones of iPhones/MacBooks are sold under the original name; the word is
+# checked in the TITLE only ("neni to replika" in a description is common).
+_REPLICA_RE = re.compile(
+    r"\b(?:replika|replica|klon|napodobenina|fake|"
+    r"kopie(?!\s+(?:faktur|dokladu|uctenk|paragon)))\b"
+)
+
+# "Original, zadna replika" / "neni to kopie" assure the opposite.
+_NEGATED_REPLICA_RE = re.compile(
+    r"\b(?:zadn[yaeo]\w*|neni|nejde\s+o|not|no)\s+(?:\w+\s+)?"
+    r"(?:replik\w*|replica|kopi\w*|klon\w*|napodobenin\w*|fake)"
 )
 
 
@@ -283,6 +300,15 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
     r"\bblokovany\s+icloud\b",
     r"\bicloud\s+blokovany\b",
     r"\bzamceny\s+icloud\b",
+    r"\bicloud\w*\s+(?:je\s+)?(?:zamcen\w*|blokovan\w*|zablokovan\w*|"
+    r"prihlasen\w*)",
+    r"\b(?:zamcen\w*|blokovan\w*|zablokovan\w*|prihlasen\w*)\s+"
+    r"(?:(?:na|v|ve|do)\s+)?icloud",
+    r"\baktivacn\w*\s+zam(?:ek|k\w*)",
+    r"\bzapomenut\w*\s+(?:heslo|kod|pin|passcode)",
+    r"\b(?:neznam|nevim)\s+(?:heslo|kod)",
+    r"\b(?:telefon|iphone)\s+(?:je\s+)?(?:zablokovan|zamcen)\w*",
+    r"\b(?:zablokovan|zamcen)\w*\s+(?:telefon|iphone)\b",
 )
 
 
@@ -291,8 +317,12 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
 _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
     r"\b(?:bez|neni|nema|zadny|zadna|zadne|no|not|non)\s+"
     r"(?:(?:na|v|ve)\s+)?"
-    r"(?:icloud\w*|activation|aktivacni|mdm|bios\w*|remote\s+management)"
+    r"(?:icloud\w*|activation|aktivacn\w*|mdm|bios\w*|remote\s+management)"
     r"(?:\s+(?:lock\w*|zamk\w*|zamek|heslo|hesla|password))?",
+    # "neni zablokovany na iCloud", "nikdy nebyl zamceny".
+    r"\b(?:neni|nebyl\w*|nikdy)\s+(?:(?:nikdy|nebyl\w*)\s+)?"
+    r"(?:blokovan\w*|zablokovan\w*|zamcen\w*)"
+    r"(?:\s+(?:na|v|ve)\s+icloud\w*)?",
     r"\b(?:icloud|mdm|bios)\s+(?:lock\s+)?"
     r"(?:free|volny|ciste|cisty|odhlasen\w*|neni|nema|zadny)\b",
     r"\b(?:odhlaseny|odhlasen)\s+(?:z\s+)?icloud\w*",
@@ -342,22 +372,27 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bbez\s+adapteru\b",
     ),
     "cracked": (
-        r"\bprasklina\b",
-        r"\bpraskle\s+sklo\b",
-        r"\bpraskly\s+displej\b",
-        r"\bpraskly\s+display\b",
+        r"\bprasklin\w*",
+        r"\bpraskl\w*\s+(?:(?:zadni|predni)\s+)?"
+        r"(?:sklo|skla|displej\w*|display|lcd|obrazovk\w*|zada)\b",
+        r"\b(?:sklo|displej|display|lcd|obrazovka)\s+(?:je\s+)?praskl\w*",
+    ),
+    "broken": (
+        r"\brozbit\w*",
     ),
     "face_id_broken": (
-        r"\bface\s*id\s+nefunguje\b",
-        r"\bface\s*id\s+nefunkcni\b",
-        r"\bnefunguje\s+face\s*id\b",
-        r"\bnefunkcni\s+face\s*id\b",
+        r"\bface\s*id\s+(?:je\s+)?(?:nefunguje|nefunkcni|nejde|vadn\w*)",
+        r"\b(?:nefunguje|nefunkcni|nejde|vadn\w*)\s+face\s*id\b",
     ),
     "touch_id_broken": (
-        r"\btouch\s*id\s+nefunguje\b",
-        r"\btouch\s*id\s+nefunkcni\b",
-        r"\bnefunguje\s+touch\s*id\b",
-        r"\bnefunkcni\s+touch\s*id\b",
+        r"\btouch\s*id\s+(?:je\s+)?(?:nefunguje|nefunkcni|nejde|vadn\w*)",
+        r"\b(?:nefunguje|nefunkcni|nejde|vadn\w*)\s+touch\s*id\b",
+    ),
+    "non_genuine_part": (
+        r"\bneoriginal\w*\s+(?:displej\w*|display|lcd|obrazovk\w*|"
+        r"baterie|baterii)\b",
+        r"\b(?:displej|display|lcd|baterie)\s+(?:je\s+)?neoriginal\w*",
+        r"\bneznam\w*\s+(?:dil|soucastk\w*|displej|baterie)\b",
     ),
     "missing_ssd": (
         r"\bchybi\s+ssd\b",
@@ -372,7 +407,38 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bbaterie\s+servis\b",
         r"\bservis\s+baterie\b",
     ),
+    # "Stav baterie 78 %" ("%" is removed by normalization).
+    "battery_below_80": (
+        r"\b(?:baterie|baterii|battery)\s+"
+        r"(?:(?:je|na|health|kapacita|stav|zdravi)\s+){0,2}[4-7]\d\b",
+    ),
 }
+
+
+# "bez prasklin", "zadna prasklina", "nikdy nebyl rozbity" and a cracked
+# SCREEN PROTECTOR describe an intact device.  Removed before damage
+# detection only.
+_BENIGN_DAMAGE_PATTERNS: tuple[str, ...] = (
+    # "zadn[yaeo]": zadny/zadna/zadne/zadnou, NOT zadni (= back side).
+    r"\b(?:bez|zadn[yaeo]\w*|nema\w*|neni|nebyl\w*|ani|nikdy)\s+"
+    r"(?:\w+\s+){0,2}?"
+    r"(?:prask\w*|rozbit\w*)",
+    r"\b(?:ochrann\w*|tvrzen\w*)\s+(?:sklo|skla|skle|folie)\s+(?:je\s+)?"
+    r"(?:prask\w*|rozbit\w*)",
+    r"\b(?:prask\w*|rozbit\w*)\s+(?:(?:je|jen|pouze)\s+)?"
+    r"(?:na\s+)?(?:ochrann\w*|tvrzen\w*)\s+(?:sklo|skla|skle|folie)",
+    r"\brozbit\w*\s+(?:obal|kryt|krabic\w*|krabick\w*|pouzdro|"
+    r"nabijeck\w*|kabel|adapter)",
+)
+
+
+def _remove_benign_damage(text: str) -> str:
+    result = text
+
+    for pattern in _BENIGN_DAMAGE_PATTERNS:
+        result = re.sub(pattern, " ", result)
+
+    return re.sub(r"\s+", " ", result).strip()
 
 
 # Functional defects worth manual inspection rather than automatic rejection.
@@ -381,6 +447,11 @@ _MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
     str,
     tuple[str, ...],
 ] = {
+    # A damaged device is not worth the price of a working one: never an
+    # automatic deal, at most a manual review.
+    "cracked": _RISK_PATTERNS["cracked"],
+    "broken": _RISK_PATTERNS["broken"],
+    "non_genuine_part": _RISK_PATTERNS["non_genuine_part"],
     "face_id_broken": _RISK_PATTERNS[
         "face_id_broken"
     ],
@@ -404,10 +475,12 @@ _MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
         r"\bnefunkcni\s+klavesnice\b",
     ),
     "display_issue": (
-        r"\bdisplej\s+nefunguje\b",
-        r"\bdisplay\s+nefunguje\b",
-        r"\bnefunguje\s+displej\b",
-        r"\bnefunguje\s+display\b",
+        r"\b(?:displej|display|lcd|obrazovka)\s+(?:nefunguje|nesviti)\b",
+        r"\b(?:nefunguje|nesviti)\s+(?:displej|display|lcd|obrazovka)\b",
+    ),
+    "charging_issue": (
+        r"\bnenabiji\b",
+        r"\bnejde\s+nabit\b",
     ),
     "wifi_issue": (
         r"\bwifi\s+nefunguje\b",
@@ -452,6 +525,12 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bna\s+nahradni\s+dily\b",
     r"\bnahradni\s+dily\b",
     r"\bna\s+dily\b",
+    r"\bna\s+nd\b",
+    r"\bnejde\s+(?:zapnout|spustit)\b",
+    r"\bnezapne\s+se\b",
+    r"\bnezapina\b",
+    r"\bnebootuje\b",
+    r"\bbootloop\w*",
     r"\bdonor\b",
     r"\bna\s+rozebrani\b",
     r"\bzcela\s+nefunkcni\b",
@@ -515,6 +594,33 @@ def _is_entire_device_nonfunctional(
         return True
 
     return False
+
+
+# ---------------------------------------------------------------------------
+# New (unused) goods
+# ---------------------------------------------------------------------------
+
+_NEW_ITEM_WORDS: tuple[str, ...] = (
+    "novy",
+    "nove",
+    "nový",
+    "nové",
+    "nerozbal",
+    "zabalen",
+    "zapecet",
+)
+
+
+def looks_like_new_item(
+    title: str,
+    condition: str | None = None,
+) -> bool:
+    """New/sealed goods sell above the used market: not a used-price sample."""
+    if condition and condition.strip().casefold().startswith("nov"):
+        return True
+
+    folded = title.casefold()
+    return any(word in folded for word in _NEW_ITEM_WORDS)
 
 
 # ---------------------------------------------------------------------------
@@ -584,8 +690,10 @@ def classify_listing(
         else "unknown"
     )
 
+    damage_text = _remove_benign_damage(combined_text)
+
     risk_flags = _find_matching_patterns(
-        combined_text,
+        damage_text,
         _RISK_PATTERNS,
     )
 
@@ -640,6 +748,22 @@ def classify_listing(
             item_type="unknown",
             risk_flags=_deduplicate(risk_flags),
             reason="The advert wants to buy/buy back a device, it sells nothing.",
+        )
+
+    if _RENTAL_AD_RE.search(title_text):
+        return ClassificationResult(
+            decision="reject",
+            item_type="unknown",
+            risk_flags=_deduplicate(risk_flags),
+            reason="The advert offers a rental, not a device for sale.",
+        )
+
+    if _REPLICA_RE.search(_NEGATED_REPLICA_RE.sub(" ", title_text)):
+        return ClassificationResult(
+            decision="reject",
+            item_type="unknown",
+            risk_flags=_deduplicate(risk_flags + ["replica"]),
+            reason="The advert sells a replica/clone, not the original device.",
         )
 
     # ------------------------------------------------------------------
@@ -723,7 +847,7 @@ def classify_listing(
     # ------------------------------------------------------------------
 
     manual_defect_flags = _find_matching_patterns(
-        combined_text,
+        damage_text,
         _MANUAL_FUNCTIONAL_DEFECT_PATTERNS,
     )
 

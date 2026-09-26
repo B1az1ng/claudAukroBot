@@ -110,3 +110,15 @@ def _no_external_price_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     import config
 
     monkeypatch.setattr(config, "PRICE_LOOKUP_ENABLED", False, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _opt_in_features_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests exercise the opt-in Telegram features and insert listings
+    without a detail page.  Quiet-mode defaults and the wait for the detail
+    page are covered by dedicated tests that override these values."""
+    import config
+
+    monkeypatch.setattr(config, "MANUAL_REVIEW_NOTIFICATIONS", True, raising=False)
+    monkeypatch.setattr(config, "MANUAL_PRICE_REQUESTS", True, raising=False)
+    monkeypatch.setattr(config, "DETAIL_WAIT_MINUTES", 0.0, raising=False)

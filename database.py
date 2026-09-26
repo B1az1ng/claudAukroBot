@@ -1962,6 +1962,34 @@ def was_notification_sent(
     return row is not None
 
 
+def get_notification_dedupe_keys(
+    item_db_id: int,
+    kind: str,
+) -> list[str]:
+    """Dedupe keys of every notification of ``kind`` sent for an item."""
+    _validate_positive_id(
+        item_db_id,
+        "item_db_id",
+    )
+    _validate_non_empty_string(kind, "kind")
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT dedupe_key
+            FROM notifications
+            WHERE item_db_id = ?
+              AND kind = ?
+            """,
+            (
+                item_db_id,
+                kind.strip(),
+            ),
+        ).fetchall()
+
+    return [str(row["dedupe_key"]) for row in rows]
+
+
 def record_notification(
     item_db_id: int,
     kind: str,
@@ -2245,6 +2273,7 @@ def get_market_samples(
     Sources: market_builder observations + fixed prices of listings the
     regular scrapers analysed.  One listing counts once per kind.
     """
+    from listing_classifier import looks_like_new_item
     from normalizer import price_group_key
 
     _validate_non_empty_string(group_key, "group_key")
@@ -2270,7 +2299,7 @@ def get_market_samples(
         rows = conn.execute(
             """
             SELECT platform, item_id, normalized_model, buy_now_price,
-                   seller_name
+                   seller_name, title, condition
             FROM scraped_items
             WHERE buy_now_price IS NOT NULL
               AND buy_now_price > 0
@@ -2284,6 +2313,11 @@ def get_market_samples(
 
     for row in rows:
         if price_group_key(row["normalized_model"]) != group_key:
+            continue
+
+        # Bazos has no condition field: "nový, nerozbalený" in the title is
+        # the only hint, and new goods would inflate the used-market price.
+        if looks_like_new_item(str(row["title"] or ""), row["condition"]):
             continue
 
         key = (row["platform"], row["item_id"], "ask")

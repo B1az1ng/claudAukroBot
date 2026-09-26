@@ -462,6 +462,16 @@ def prepare_deal(
     )
 
     monkeypatch.setattr(
+        notifier_bot.database,
+        "get_notification_dedupe_keys",
+        lambda *args: (
+            [f"deal:{deal_item()['buy_now_price']}:100:100"]
+            if already_sent
+            else []
+        ),
+    )
+
+    monkeypatch.setattr(
         notifier_bot,
         "calculate_fixed_deal",
         lambda item, reference: (

@@ -45,7 +45,7 @@ import database
 import scraper_aukro
 import scraper_bazos
 from arbitrage_engine import calculate_selling_cost, price_group_is_specific
-from listing_classifier import classify_listing
+from listing_classifier import classify_listing, looks_like_new_item
 from normalizer import normalize_model, price_group_key
 
 
@@ -99,8 +99,6 @@ BLOCKED_PAUSE_SECONDS = 900
 OUTLIER_LOW = 0.55
 OUTLIER_HIGH = 1.7
 
-_NEW_ITEM_WORDS = ("novy", "nove", "nový", "nové", "nerozbal", "zabalen", "zapecet")
-
 
 # ---------------------------------------------------------------------------
 # Queries
@@ -127,11 +125,7 @@ def load_queries(path: Path = QUERIES_FILE) -> list[str]:
 
 
 def _is_new_item(title: str, condition: str | None) -> bool:
-    if condition and condition.strip().casefold().startswith("nov"):
-        return True
-
-    folded = title.casefold()
-    return any(word in folded for word in _NEW_ITEM_WORDS)
+    return looks_like_new_item(title, condition)
 
 
 def _model_is_specific(model_key: str) -> bool:
@@ -299,6 +293,13 @@ def estimate_price(samples: Iterable[dict[str, Any]]) -> dict[str, int] | None:
 
 
 def refresh_group_price(group_key: str) -> dict[str, int] | None:
+    if not price_group_is_specific(group_key):
+        # E.g. a gaming series known only by its CPU: RTX 3050 ... 3080
+        # machines in one group give a price that fits none of them.
+        if database.delete_auto_price(group_key):
+            logger.info("Automatic price for %s removed: group too vague", group_key)
+        return None
+
     samples = database.get_market_samples(
         group_key,
         days=config.MARKET_SAMPLE_DAYS,

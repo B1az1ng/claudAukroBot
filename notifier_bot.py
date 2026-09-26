@@ -4,6 +4,7 @@ import hashlib
 import html
 import json
 import logging
+import math
 import random
 import re
 import threading
@@ -38,6 +39,17 @@ OUTBOX_BATCH_SIZE = 100
 DEAL_NOTIFICATION_KIND = "deal"
 REVIEW_NOTIFICATION_KIND = "manual_review"
 AUCTION_NOTIFICATION_KIND = "auction_reminder"
+
+# The same listing is announced again only after a real price cut.  A fee or
+# shipping value parsed later, or a seller editing the text, is not news.
+DEAL_REPEAT_MIN_DROP = 0.03
+
+# Aukro buyer-protection fee (live data 2026-09): 5 CZK + 5 %, max 500 CZK.
+# It is charged on the FINAL price, so the fee stored for a running auction
+# (computed from the current bid) grows with every bid.
+AUKRO_FEE_FIXED = 5
+AUKRO_FEE_RATE = 0.05
+AUKRO_FEE_CAP = 500
 
 # "25000 19000", also tolerated: "25000, 19000", "25000/19000",
 # "25000;19000".  Thousands separators inside a number are NOT supported on
@@ -1093,6 +1105,28 @@ def _process_waiting_manual_item(
     )
 
 
+def _drop_waiting_item_quietly(
+    item: dict[str, Any],
+) -> None:
+    """MANUAL_PRICE_REQUESTS=false: never ask the user for a price.
+
+    A price that appears later (market_builder, /price) re-opens ignored
+    listings of the model, so nothing is lost for good.
+    """
+    db_id = int(item["id"])
+    model_key = item.get("normalized_model")
+
+    if (
+        isinstance(model_key, str)
+        and model_key.strip()
+        and database.get_reference_price(model_key.strip()) is not None
+    ):
+        database.update_item_status(db_id, "new")
+        return
+
+    database.update_item_status(db_id, "ignored")
+
+
 def process_waiting_manual_prices(
     bot: telebot.TeleBot,
 ) -> int:
@@ -1101,6 +1135,18 @@ def process_waiting_manual_prices(
             "waiting_manual_price"
         )
     )
+
+    if not config.MANUAL_PRICE_REQUESTS:
+        for item in items:
+            try:
+                _drop_waiting_item_quietly(item)
+            except Exception:
+                logger.exception(
+                    "Failed to park waiting item db_id=%r",
+                    item.get("id"),
+                )
+
+        return len(items)
 
     for item in items:
         try:
@@ -1135,6 +1181,32 @@ def _build_deal_dedupe_key(
         f"{_shipping_price(item)}:"
         f"{_effective_platform_fee(item)}"
     )
+
+
+def _deal_already_announced(
+    db_id: int,
+    item: dict[str, Any],
+) -> bool:
+    """Was this listing announced before at (about) this price or lower?
+
+    Keys have the form ``deal:<buy_now>:<shipping>:<fee>``.
+    """
+    previous: list[int] = []
+
+    for key in database.get_notification_dedupe_keys(
+        db_id,
+        DEAL_NOTIFICATION_KIND,
+    ):
+        try:
+            previous.append(int(key.split(":")[1]))
+        except (IndexError, ValueError):
+            continue
+
+    if not previous:
+        return False
+
+    price = int(item["buy_now_price"])
+    return price > min(previous) * (1 - DEAL_REPEAT_MIN_DROP)
 
 
 def _build_deal_message(
@@ -1304,11 +1376,7 @@ def _process_ready_deal(
         )
     )
 
-    if database.was_notification_sent(
-        db_id,
-        DEAL_NOTIFICATION_KIND,
-        dedupe_key,
-    ):
+    if _deal_already_announced(db_id, item):
         database.update_item_status(
             db_id,
             "deal_notified",
@@ -1520,6 +1588,20 @@ def process_manual_reviews(
         )
     )
 
+    if not config.MANUAL_REVIEW_NOTIFICATIONS:
+        # Quiet mode: a defect/lock/unknown-model advert has no calculated
+        # profit, so it is dropped instead of asking the user to look at it.
+        for item in items:
+            try:
+                database.update_item_status(int(item["id"]), "ignored")
+            except Exception:
+                logger.exception(
+                    "Failed to drop manual review db_id=%r",
+                    item.get("id"),
+                )
+
+        return len(items)
+
     for item in items:
         try:
             _process_manual_review(
@@ -1670,6 +1752,45 @@ def _auction_threshold_is_stale(
     return remaining_seconds <= next_lower * 60
 
 
+def _aukro_fee(price: int) -> int:
+    return min(
+        AUKRO_FEE_CAP,
+        math.ceil(AUKRO_FEE_FIXED + price * AUKRO_FEE_RATE),
+    )
+
+
+def _max_bid(
+    item: dict[str, Any],
+    max_total_cost: int,
+) -> int:
+    """Highest bid whose total (bid + shipping + fee) fits max_total_cost."""
+    budget = max_total_cost - _shipping_price(item)
+    fee = _effective_platform_fee(item)
+
+    charges_growing_fee = (
+        str(item.get("platform") or "").lower() == "aukro"
+        and item.get("platform_fee") is not None
+    )
+
+    if not charges_growing_fee:
+        return max(0, budget - fee)
+
+    # The fee at the winning bid, never less than the fee already known.
+    bid = math.floor(
+        (budget - AUKRO_FEE_FIXED) / (1 + AUKRO_FEE_RATE)
+    )
+
+    if _aukro_fee(bid) >= AUKRO_FEE_CAP:
+        bid = budget - AUKRO_FEE_CAP
+
+    bid = min(bid, budget - fee)
+
+    while bid > 0 and bid + max(fee, _aukro_fee(bid)) > budget:
+        bid -= 1
+
+    return max(0, bid)
+
+
 def _build_auction_message(
     item: dict[str, Any],
     *,
@@ -1679,8 +1800,7 @@ def _build_auction_message(
     market_price: int,
     remaining_seconds: float,
 ) -> str:
-    extras = _shipping_price(item) + _effective_platform_fee(item)
-    max_bid = max(0, max_total_cost - extras)
+    max_bid = _max_bid(item, max_total_cost)
 
     buy_now_line = ""
     if item.get("buy_now_price") is not None:

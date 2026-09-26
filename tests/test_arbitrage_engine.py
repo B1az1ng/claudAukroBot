@@ -916,6 +916,9 @@ def test_both_listing_below_fixed_minimum_keeps_auction_path(
         )
     )
     monkeypatch.setattr(arbitrage_engine.config, "MIN_LISTING_PRICE", 10_000)
+    # 9 200 CZK for a 23 000 CZK laptop is below the scam guard; this test
+    # is about MIN_LISTING_PRICE only.
+    monkeypatch.setattr(arbitrage_engine.config, "SUSPICIOUS_PRICE_RATIO", 0.0)
     arbitrage_engine.process_item(database.get_item(int(result["db_id"])))
     stored = database.get_item(int(result["db_id"]))
     assert stored is not None

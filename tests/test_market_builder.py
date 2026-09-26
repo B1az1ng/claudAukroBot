@@ -171,10 +171,11 @@ def test_new_auto_price_reanalyses_waiting_items(temp_database: Path) -> None:
 
 def test_cheap_listing_of_valuable_model_becomes_deal(temp_database: Path) -> None:
     _auto("iphone 13 pro 128gb", 11000, 8900)
+    # Below MIN_LISTING_PRICE, yet above the scam guard (50 % of market).
     result = database.upsert_scraped_item(
         ScrapedItem(
             platform="bazos", item_id="deal1", title="iPhone 13 Pro 128GB zachovalý",
-            url="https://mobil.bazos.cz/inzerat/2/x.php", buy_now_price=5100,
+            url="https://mobil.bazos.cz/inzerat/2/x.php", buy_now_price=6500,
             listing_mode="fixed",
         )
     )

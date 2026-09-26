@@ -7,7 +7,7 @@ import random
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -60,6 +60,20 @@ _STRONG_DEVICE_TITLE_RE = re.compile(
     r"omen|victus|elitebook|probook|zbook|envy|pavilion|spectre|"
     r"xps|latitude|inspiron|precision|alienware|vostro|"
     r"katana|cyborg|raider|vector|stealth|prestige|modern"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Brands of the target laptops also sell GPUs, handhelds, tablets and
+# desktops ("ASUS ROG Strix RTX 4070", "Lenovo Legion Go").  Such a title has
+# no laptop model, and without a model there is nothing to price.
+_OTHER_PRODUCT_TITLE_RE = re.compile(
+    r"\b(?:"
+    r"legion\s+go|rog\s+ally|rog\s+phone|steam\s+deck|"
+    r"grafick[aáé]\s+kart[ayu]?|rtx|gtx|radeon|"
+    r"tower|desktop|pc\s+sestava|hern[ií]\s+(?:pc|po[cč][ií]ta[cč]|sestava)|"
+    r"po[cč][ií]ta[cč]|monitor|tablet|tab|ipad|watch|airpods|"
+    r"z[aá]kladn[ií]\s+deska|motherboard"
     r")\b",
     re.IGNORECASE,
 )
@@ -282,6 +296,12 @@ def _has_model_code(group: str) -> bool:
     )
 
 
+_GAMING_SERIES_RE = re.compile(
+    r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
+    r"katana|cyborg|raider|vector|stealth|alienware)\b"
+)
+
+
 def price_group_is_specific(model_key: str) -> bool:
     """Does the PRICE GROUP of a model identify a price level?
 
@@ -313,9 +333,18 @@ def price_group_is_specific(model_key: str) -> bool:
         return has_chip and has_storage
 
     group = price_group_key(model_key)
-    return len(group.split()) >= 3 and (
-        _has_cpu(group) or _has_gpu(group) or _has_model_code(group)
-    )
+
+    if len(group.split()) < 3:
+        return False
+
+    if _GAMING_SERIES_RE.search(group):
+        # One gaming series spans RTX 3050 ... RTX 3080 at 15-35k CZK; the
+        # CPU alone does not identify the price level, the GPU does.
+        return _has_gpu(group) or (
+            _has_model_code(group) and not _has_cpu(group)
+        )
+
+    return _has_cpu(group) or _has_gpu(group) or _has_model_code(group)
 
 
 def _looks_like_target_listing(
@@ -477,11 +506,7 @@ def assess_liquidity(
         score += 5 if storage else -10
 
     else:
-        gaming = bool(re.search(
-            r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
-            r"katana|cyborg|raider|vector|stealth|alienware)\b",
-            key,
-        ))
+        gaming = bool(_GAMING_SERIES_RE.search(key))
         premium_business = bool(re.search(
             r"\b(?:thinkpad|latitude|elitebook|probook|xps|zbook)\b",
             key,
@@ -692,6 +717,12 @@ def calculate_fixed_deal(
         "minimum_roi": (
             roi >= config.MIN_ROI
         ),
+        # Far below the market a "deal" is nearly always a scam, a replica
+        # or a broken/locked device whose defect is not in the text.
+        "not_suspiciously_cheap": (
+            total_cost
+            >= _suspicious_price_ratio() * reference.market_price
+        ),
     }
 
     is_interesting = all(
@@ -725,6 +756,10 @@ def calculate_fixed_deal(
         is_interesting=is_interesting,
         reason=reason,
     )
+
+
+def _suspicious_price_ratio() -> float:
+    return float(getattr(config, "SUSPICIOUS_PRICE_RATIO", 0.0) or 0.0)
 
 
 def calculate_auction_current_total(
@@ -939,6 +974,12 @@ def _worth_manual_review(
     title = str(item.get("title") or "")
 
     if not _STRONG_DEVICE_TITLE_RE.search(title):
+        return False
+
+    if (
+        _OTHER_PRODUCT_TITLE_RE.search(title)
+        and normalize_model(title) is None
+    ):
         return False
 
     if _has_usable_fixed_price(item):
@@ -1247,10 +1288,56 @@ def _park_failed_item(item: dict[str, Any]) -> None:
         )
 
 
+def _awaiting_detail(
+    item: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Is the scraper probably still loading this listing's detail page?
+
+    Scrapers store a new listing from the search page first and fetch its
+    description a moment later.  Analysing the title alone could announce a
+    deal whose description says "iCloud lock" or "nefunkční" - and the
+    description arriving later produced a second message.  The wait is
+    bounded: a listing whose detail never loads is analysed afterwards.
+    """
+    if item.get("details_fetched_at") or item.get("description"):
+        return False
+
+    # A pure auction is announced only by reminders near its end; the
+    # watcher reloads the detail page before them, and waiting here could
+    # miss an auction that ends soon.
+    if item.get("buy_now_price") is None:
+        return False
+
+    minutes = float(getattr(config, "DETAIL_WAIT_MINUTES", 0) or 0)
+
+    if minutes <= 0:
+        return False
+
+    raw = item.get("first_seen_at")
+
+    if not isinstance(raw, str) or not raw:
+        return False
+
+    try:
+        first_seen = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+
+    if first_seen.tzinfo is None:
+        first_seen = first_seen.replace(tzinfo=timezone.utc)
+
+    current = now or datetime.now(timezone.utc)
+    return current - first_seen < timedelta(minutes=minutes)
+
+
 def process_pending_items() -> int:
-    items = (
-        database.get_unprocessed_items()
-    )
+    items = [
+        item
+        for item in database.get_unprocessed_items()
+        if not _awaiting_detail(item)
+    ]
 
     if not items:
         return 0
