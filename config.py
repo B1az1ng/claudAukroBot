@@ -237,6 +237,9 @@ class Settings:
     daily_summary_hour: int = 21
     # Sbazar.cz search URLs ("|"-separated); empty = scraper not started.
     sbazar_urls: list[str] = field(default_factory=list)
+    # Aukro deals need only this share of MIN_EXPECTED_PROFIT / MIN_ROI:
+    # buyer protection and a Buy button make them safer than Bazos/Sbazar.
+    aukro_profit_factor: float = 0.75
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -389,6 +392,9 @@ class Settings:
 
         if not -1 <= self.daily_summary_hour <= 23:
             raise ConfigError("DAILY_SUMMARY_HOUR must be -1 (off) or 0-23")
+
+        if not 0.3 <= self.aukro_profit_factor <= 1.5:
+            raise ConfigError("AUKRO_PROFIT_FACTOR must be between 0.3 and 1.5")
 
         if self.bazos_shipping_estimate < 0:
             raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
@@ -690,6 +696,11 @@ def load_settings() -> Settings:
             os.getenv("SBAZAR_URLS"),
             separator="|",
         ),
+        aukro_profit_factor=parse_float(
+            os.getenv("AUKRO_PROFIT_FACTOR"),
+            0.75,
+            name="AUKRO_PROFIT_FACTOR",
+        ),
     )
 
     settings.validate()
@@ -785,6 +796,7 @@ NEAR_MISS_RATIO = SETTINGS.near_miss_ratio
 SCRAPER_SILENCE_MINUTES = SETTINGS.scraper_silence_minutes
 DAILY_SUMMARY_HOUR = SETTINGS.daily_summary_hour
 SBAZAR_URLS = SETTINGS.sbazar_urls
+AUKRO_PROFIT_FACTOR = SETTINGS.aukro_profit_factor
 
 
 def require_telegram_config() -> None:

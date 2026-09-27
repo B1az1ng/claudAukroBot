@@ -165,3 +165,12 @@ def _no_daily_summary(monkeypatch: pytest.MonkeyPatch) -> None:
     import config
 
     monkeypatch.setattr(config, "DAILY_SUMMARY_HOUR", -1, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _same_thresholds_on_every_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests use Aukro items and the plain thresholds; the Aukro
+    bonus (AUKRO_PROFIT_FACTOR) has dedicated tests."""
+    import config
+
+    monkeypatch.setattr(config, "AUKRO_PROFIT_FACTOR", 1.0, raising=False)

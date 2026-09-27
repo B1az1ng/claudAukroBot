@@ -1424,7 +1424,14 @@ def _build_deal_message(
     return (
         "🚨 <b>ПОТЕНЦИАЛЬНЫЙ ФЛИП</b>\n\n"
         f"<b>{_escape(item.get('title'))}</b>\n\n"
-        f"Площадка: {_escape(platform)}\n\n"
+        f"Площадка: {_escape(platform)}"
+        + (
+            " 🛡 защита покупателя (порог прибыли снижен)"
+            if platform.lower() == "aukro"
+            and float(getattr(config, "AUKRO_PROFIT_FACTOR", 1.0) or 1.0) < 1
+            else ""
+        )
+        + "\n\n"
         "Цена товара: "
         f"<b>{_money(item.get('buy_now_price'))}</b>\n"
         "Доставка: "

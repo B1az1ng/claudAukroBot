@@ -784,21 +784,62 @@ def calculate_total_cost(
     )
 
 
+def platform_thresholds(item: dict[str, Any]) -> tuple[int, float]:
+    """(min profit, min ROI) for this listing's platform.
+
+    Aukro has buyer protection and a Buy button, so a smaller margin is
+    worth taking there (AUKRO_PROFIT_FACTOR, e.g. 0.7 = 70 % of the usual
+    thresholds).  Bazos/Sbazar keep the full thresholds.
+    """
+    factor = 1.0
+
+    if str(item.get("platform") or "").lower() == "aukro":
+        factor = float(getattr(config, "AUKRO_PROFIT_FACTOR", 1.0) or 1.0)
+
+    return (
+        int(config.MIN_EXPECTED_PROFIT * factor),
+        float(config.MIN_ROI) * factor,
+    )
+
+
+def _max_cost_for(market_price: int, min_profit: int, min_roi: float) -> int:
+    net_sale = market_price - calculate_selling_cost(market_price)
+    return max(0, min(net_sale - min_profit, math.floor(net_sale / (1 + min_roi))))
+
+
 def condition_adjusted_reference(
     item: dict[str, Any],
     reference: ReferencePrice,
 ) -> ReferencePrice:
-    """Scale market price and max cost by the stated condition (battery,
-    wear, "jako nový").  See condition.py; neutral text changes nothing."""
-    adjustment = assess_condition(item)
+    """The reference price for THIS listing.
 
-    if adjustment.is_neutral:
+    * market price and max cost scale with the stated condition (battery,
+      wear, "jako nový"; see condition.py);
+    * on Aukro the max cost is raised to what the relaxed Aukro thresholds
+      allow (platform_thresholds), so safer purchases pass more often.
+    Neutral text on Bazos/Sbazar changes nothing.
+    """
+    adjustment = assess_condition(item)
+    market = reference.market_price
+    max_cost = reference.max_total_cost
+
+    if not adjustment.is_neutral:
+        market = int(market * adjustment.factor) // 100 * 100
+        max_cost = int(max_cost * adjustment.factor) // 100 * 100
+
+    min_profit, min_roi = platform_thresholds(item)
+
+    if (min_profit, min_roi) != (int(config.MIN_EXPECTED_PROFIT), float(config.MIN_ROI)):
+        relaxed = _max_cost_for(market, min_profit, min_roi) // 100 * 100
+        max_cost = min(max(max_cost, relaxed), market - 100)
+
+    if market == reference.market_price and max_cost == reference.max_total_cost:
         return reference
 
     return dataclasses.replace(
         reference,
-        market_price=int(reference.market_price * adjustment.factor) // 100 * 100,
-        max_total_cost=int(reference.max_total_cost * adjustment.factor) // 100 * 100,
+        market_price=market,
+        max_total_cost=max_cost,
     )
 
 
@@ -812,6 +853,7 @@ def calculate_fixed_deal(
     The market price is adjusted for the condition stated in the listing.
     """
     reference = condition_adjusted_reference(item, reference)
+    min_profit, min_roi = platform_thresholds(item)
     db_id = int(item["id"])
 
     buy_now_price = item.get(
@@ -864,10 +906,10 @@ def calculate_fixed_deal(
         ),
         "minimum_profit": (
             expected_profit
-            >= config.MIN_EXPECTED_PROFIT
+            >= min_profit
         ),
         "minimum_roi": (
-            roi >= config.MIN_ROI
+            roi >= min_roi
         ),
         # Far below the market a "deal" is nearly always a scam, a replica
         # or a broken/locked device whose defect is not in the text.
@@ -940,9 +982,10 @@ def negotiation_prices(
         reference.market_price
     )
 
+    min_profit, min_roi = platform_thresholds(item)
     max_cost = min(
-        net_sale - int(config.MIN_EXPECTED_PROFIT),
-        math.floor(net_sale / (1 + float(config.MIN_ROI))),
+        net_sale - min_profit,
+        math.floor(net_sale / (1 + min_roi)),
         reference.max_total_cost,
     )
     max_price = min(asking, (max_cost - extras) // 100 * 100)
