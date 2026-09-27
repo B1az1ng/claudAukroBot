@@ -22,6 +22,7 @@ import price_lookup
 from condition import assess_condition
 from normalizer import normalize_model, price_group_key
 from arbitrage_engine import (
+    CLASSIFIED_PLATFORMS,
     _get_shipping_price,
     _is_stale,
     assess_liquidity,
@@ -282,7 +283,7 @@ def _effective_platform_fee(
         # Same rule as arbitrage_engine._get_platform_fee: no fee on Bazos.
         value = (
             0
-            if str(item.get("platform") or "").lower() == "bazos"
+            if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS
             else config.DEFAULT_PLATFORM_FEE
         )
 
@@ -383,6 +384,7 @@ def _listing_url(
 _PLATFORM_LABELS = {
     "aukro": "Aukro",
     "bazos": "Bazoš",
+    "sbazar": "Sbazar",
 }
 
 
@@ -1389,7 +1391,7 @@ def _build_deal_message(
         f"{_money(_shipping_price(item))}"
         + (
             " (оценка)"
-            if str(item.get("platform") or "").lower() == "bazos"
+            if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS
             and _shipping_price(item) != int(item.get("shipping_price") or 0)
             else ""
         )
@@ -2324,6 +2326,7 @@ def _configured_platforms() -> list[str]:
         for platform, urls in (
             ("aukro", getattr(config, "AUKRO_URLS", None)),
             ("bazos", getattr(config, "BAZOS_URLS", None)),
+            ("sbazar", getattr(config, "SBAZAR_URLS", None)),
         )
         if urls
     ]

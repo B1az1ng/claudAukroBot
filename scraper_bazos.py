@@ -1165,6 +1165,10 @@ class SiteBlockedError(RuntimeError):
 
 
 class BazosClient:
+    # Sbazar (scraper_sbazar.SbazarClient) reuses this client.
+    SITE = "bazos"
+    LABEL = "Bazos"
+
     def __init__(self) -> None:
         self.blocked_until = 0.0
         self.session = requests.Session(
@@ -1231,10 +1235,10 @@ class BazosClient:
         # market builder back off together.
         if (
             time.monotonic() < self.blocked_until
-            or database.site_cooldown_seconds("bazos") > 0
+            or database.site_cooldown_seconds(self.SITE) > 0
         ):
             raise SiteBlockedError(
-                "Bazos cooldown after repeated HTTP 403/429; "
+                f"{self.LABEL} cooldown after repeated HTTP 403/429; "
                 f"skipping {url}"
             )
 
@@ -1255,7 +1259,8 @@ class BazosClient:
                 last_error = exc
 
                 logger.warning(
-                    "Bazos network error for %s: %s",
+                    "%s network error for %s: %s",
+                    self.LABEL,
                     url,
                     exc,
                 )
@@ -1278,9 +1283,10 @@ class BazosClient:
                 blocked_responses += 1
                 logger.warning(
                     (
-                        "Bazos returned HTTP %d for %s. "
+                        "%s returned HTTP %d for %s. "
                         "Backing off; no bypass attempted."
                     ),
+                    self.LABEL,
                     status,
                     url,
                 )
@@ -1296,7 +1302,8 @@ class BazosClient:
 
             if 500 <= status < 600:
                 logger.warning(
-                    "Bazos returned HTTP %d for %s",
+                    "%s returned HTTP %d for %s",
+                    self.LABEL,
                     status,
                     url,
                 )
@@ -1308,7 +1315,7 @@ class BazosClient:
                 continue
 
             raise RuntimeError(
-                f"Bazos returned HTTP "
+                f"{self.LABEL} returned HTTP "
                 f"{status} for {url}"
             )
 
@@ -1316,23 +1323,24 @@ class BazosClient:
             self.blocked_until = (
                 time.monotonic() + BLOCKED_COOLDOWN_SECONDS
             )
-            database.block_site("bazos", BLOCKED_COOLDOWN_SECONDS)
+            database.block_site(self.SITE, BLOCKED_COOLDOWN_SECONDS)
             logger.error(
-                "Bazos keeps answering 403/429; pausing all requests "
+                "%s keeps answering 403/429; pausing all requests "
                 "for %.0f s. CAPTCHA/access controls are not bypassed.",
+                self.LABEL,
                 BLOCKED_COOLDOWN_SECONDS,
             )
             raise SiteBlockedError(
-                f"Bazos blocked {url} with HTTP 403/429"
+                f"{self.LABEL} blocked {url} with HTTP 403/429"
             )
 
         if last_error is not None:
             raise RuntimeError(
-                f"Failed to fetch Bazos URL {url}"
+                f"Failed to fetch {self.LABEL} URL {url}"
             ) from last_error
 
         raise RuntimeError(
-            f"Failed to fetch Bazos URL {url} "
+            f"Failed to fetch {self.LABEL} URL {url} "
             f"after {MAX_HTTP_ATTEMPTS} attempts"
         )
 

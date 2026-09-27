@@ -53,7 +53,7 @@ _NEGATED_WEAR_RE = re.compile(
 )
 
 _BOX_RE = re.compile(
-    r"\b(?:krabic\w*|origin[aá]ln[ií]\s+balen[ií]|kompletn[ií]\s+balen[ií])",
+    r"\b(?:krabi[cč]\w*|origin[aá]ln[ií]\s+balen[ií]|kompletn[ií]\s+balen[ií])",
     re.IGNORECASE,
 )
 

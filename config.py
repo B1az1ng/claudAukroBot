@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -235,6 +235,8 @@ class Settings:
     scraper_silence_minutes: float = 60.0
     # Hour (Prague time, 0-23) of the daily Telegram summary; -1 disables.
     daily_summary_hour: int = 21
+    # Sbazar.cz search URLs ("|"-separated); empty = scraper not started.
+    sbazar_urls: list[str] = field(default_factory=list)
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -427,6 +429,10 @@ class Settings:
         _validate_http_urls(
             self.bazos_urls,
             name="BAZOS_URLS",
+        )
+        _validate_http_urls(
+            self.sbazar_urls,
+            name="SBAZAR_URLS",
         )
 
     def require_telegram(self) -> None:
@@ -680,6 +686,10 @@ def load_settings() -> Settings:
             21,
             name="DAILY_SUMMARY_HOUR",
         ),
+        sbazar_urls=parse_list(
+            os.getenv("SBAZAR_URLS"),
+            separator="|",
+        ),
     )
 
     settings.validate()
@@ -774,6 +784,7 @@ BAZOS_SHIPPING_ESTIMATE = SETTINGS.bazos_shipping_estimate
 NEAR_MISS_RATIO = SETTINGS.near_miss_ratio
 SCRAPER_SILENCE_MINUTES = SETTINGS.scraper_silence_minutes
 DAILY_SUMMARY_HOUR = SETTINGS.daily_summary_hour
+SBAZAR_URLS = SETTINGS.sbazar_urls
 
 
 def require_telegram_config() -> None:

@@ -185,6 +185,10 @@ def _as_non_negative_int(
     return max(0, parsed)
 
 
+# Classified sites: no buyer fee and no shipping price in the listing.
+CLASSIFIED_PLATFORMS = frozenset({"bazos", "sbazar"})
+
+
 def _get_platform_fee(
     item: dict[str, Any],
 ) -> int:
@@ -199,7 +203,7 @@ def _get_platform_fee(
 
     # Bazos charges the buyer nothing; DEFAULT_PLATFORM_FEE is the fallback
     # for an Aukro lot whose fee could not be read.
-    if str(item.get("platform") or "").lower() == "bazos":
+    if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS:
         return 0
 
     return _as_non_negative_int(
@@ -215,7 +219,7 @@ def _get_shipping_price(
     )
 
     # Bazos shows no shipping price (stored as 0 = unknown).
-    if str(item.get("platform") or "").lower() == "bazos":
+    if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS:
         return max(
             shipping,
             _as_non_negative_int(

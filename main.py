@@ -44,6 +44,7 @@ SHUTDOWN_GRACE_SECONDS = 8.0
 PROCESS_SCRIPTS: dict[str, str] = {
     "scraper_aukro": "scraper_aukro.py",
     "scraper_bazos": "scraper_bazos.py",
+    "scraper_sbazar": "scraper_sbazar.py",
     "arbitrage_engine": "arbitrage_engine.py",
     "auction_watcher": "auction_watcher.py",
     "notifier_bot": "notifier_bot.py",
@@ -718,6 +719,10 @@ def enabled_process_scripts() -> dict[str, str]:
         )
         scripts.pop("scraper_bazos", None)
 
+    if not getattr(config, "SBAZAR_URLS", None):
+        # Optional third site: no warning, most setups do not use it.
+        scripts.pop("scraper_sbazar", None)
+
     if not getattr(config, "MARKET_BUILDER_ENABLED", True):
         scripts.pop("market_builder", None)
 
@@ -728,9 +733,13 @@ def validate_startup_config() -> None:
     """Fail fast with a readable message instead of child crash loops."""
     config.require_telegram_config()
 
-    if not config.AUKRO_URLS and not config.BAZOS_URLS:
+    if (
+        not config.AUKRO_URLS
+        and not config.BAZOS_URLS
+        and not getattr(config, "SBAZAR_URLS", None)
+    ):
         raise config.ConfigError(
-            "Neither AUKRO_URLS nor BAZOS_URLS is configured in .env"
+            "None of AUKRO_URLS, BAZOS_URLS, SBAZAR_URLS is configured in .env"
         )
 
 
