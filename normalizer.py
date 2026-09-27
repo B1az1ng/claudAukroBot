@@ -627,6 +627,97 @@ def _normalize_iphone(
 
 
 # ---------------------------------------------------------------------------
+# iPad / AirPods
+# ---------------------------------------------------------------------------
+
+_IPAD_STORAGE_VALUES = _IPHONE_STORAGE_VALUES
+
+# "iPad Air 5", "iPad Air (5. generace)", "iPad 10th gen", "iPad mini 6".
+_IPAD_GENERATION_RE = re.compile(
+    r"\(?\b(\d{1,2})\s*\.?\s*(?:gen\w*|generace|generation|th|nd|rd|st)\b"
+)
+
+
+def _normalize_ipad(text: str) -> str | None:
+    """'ipad air m2 11 256gb', 'ipad pro 11 m4 512gb', 'ipad mini 6 64gb',
+    'ipad 10 64gb'.  Generation or chip is required: an iPad 5 and an iPad
+    10 differ by thousands of CZK."""
+    match = re.search(r"\bipad\s*(pro|air|mini)?\b", text)
+
+    if match is None:
+        return None
+
+    line = match.group(1) or ""
+    rest = text[match.end():match.end() + 80]
+    parts = ["ipad"] + ([line] if line else [])
+
+    chip = re.search(r"\bm([1-5])\b", rest)
+    generation = _IPAD_GENERATION_RE.search(rest)
+    bare_number = re.match(r"\s*(\d{1,2})\b(?!\s*(?:gb|tb|\"|palc|inch|\.\d))", rest)
+
+    screen = None
+    if line in {"pro", "air"}:
+        screen_match = re.search(r"\b(11|12[.,]9|13)\s*(?:\"|''|palc\w*|inch\w*|in)?(?=\s|$|,)", rest)
+        if screen_match and (chip or line == "pro" or screen_match.group(1) != "11"):
+            screen = screen_match.group(1).replace(",", ".")
+
+    if chip:
+        if screen:
+            parts.append(screen)
+        parts.append(f"m{chip.group(1)}")
+    elif generation:
+        parts.append(generation.group(1))
+    elif bare_number and not (line == "pro" and bare_number.group(1) in {"11", "12", "13"}):
+        parts.append(bare_number.group(1))
+    elif line == "pro" and screen:
+        # "iPad Pro 12.9 (2021)" without chip/generation: year identifies it.
+        year = re.search(r"\b(20(?:1[5-9]|2\d))\b", rest)
+        parts.append(screen)
+        if year:
+            parts.append(year.group(1))
+    else:
+        year = re.search(r"\b(20(?:1[5-9]|2\d))\b", rest)
+        if year:
+            parts.append(year.group(1))
+
+    for capacity, _, _ in _capacity_matches(text):
+        if capacity in _IPAD_STORAGE_VALUES:
+            parts.append(capacity)
+            break
+
+    return " ".join(parts)
+
+
+def _normalize_airpods(text: str) -> str | None:
+    """'airpods pro 2', 'airpods 4', 'airpods max'.  USB-C/Lightning and
+    ANC variants of one generation are pooled."""
+    match = re.search(r"\bair\s*pods?\b", text)
+
+    if match is None:
+        return None
+
+    rest = text[match.end():match.end() + 40]
+
+    if re.match(r"\s*max\b", rest):
+        return "airpods max"
+
+    pro = re.match(r"\s*pro\b", rest)
+    after = rest[pro.end():] if pro else rest
+    generation = re.match(
+        r"\s*\(?\s*(\d)\s*\.?\s*(?:gen\w*|generace|generation|nd|rd|th)?\b", after
+    ) or _IPAD_GENERATION_RE.search(after[:25])
+
+    parts = ["airpods"] + (["pro"] if pro else [])
+
+    if generation and 1 <= int(generation.group(1)) <= 4:
+        number = generation.group(1)
+        # "AirPods Pro 1" = the original Pro.
+        parts.append(number)
+
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # MacBook
 # ---------------------------------------------------------------------------
 
@@ -1020,6 +1111,17 @@ def normalize_model(
     if iphone:
         return iphone
 
+    # Before the MacBook/laptop rules: "iPad Pro M4" is not a MacBook.
+    ipad = _normalize_ipad(text)
+
+    if ipad:
+        return ipad
+
+    airpods = _normalize_airpods(text)
+
+    if airpods:
+        return airpods
+
     macbook = _normalize_macbook(text)
 
     if macbook:
@@ -1055,7 +1157,7 @@ def price_group_key(model_key: str) -> str:
 
     tokens = model_key.split()
 
-    if not tokens or tokens[0] == "iphone":
+    if not tokens or tokens[0] in {"iphone", "ipad", "airpods"}:
         return model_key.strip()
 
     if tokens[0] == "macbook":

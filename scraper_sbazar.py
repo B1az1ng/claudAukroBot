@@ -315,7 +315,12 @@ def _process_listings(
     listings: list[SbazarListing],
     consecutive_known: int,
 ) -> tuple[int, bool]:
-    for listing in listings:
+    # Detail pages are fetched with a pause each: the first scan of a page
+    # takes minutes, so report progress instead of looking frozen.
+    for position, listing in enumerate(listings, start=1):
+        if position % 10 == 0:
+            logger.info("Sbazar: processed %d/%d adverts", position, len(listings))
+
         try:
             result = database.upsert_scraped_item(_stable_partial_item(listing))
             db_id = int(result["db_id"])

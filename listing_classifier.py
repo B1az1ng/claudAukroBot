@@ -73,6 +73,8 @@ def _deduplicate(values: list[str]) -> list[str]:
 
 _DEVICE_MARKERS: tuple[str, ...] = (
     r"\biphone\b",
+    r"\bipad\b",
+    r"\bair\s*pods?\b",
     r"\bmacbook\b",
     r"\bnotebook\b",
     r"\blaptop\b",
@@ -291,8 +293,24 @@ def _fold_keep_punctuation(text: str) -> str:
     return re.sub(r"\s+", " ", folded.casefold()).strip()
 
 
+# AirPods sold in pieces: "Levé sluchátko AirPods Pro 2", "Nabíjecí pouzdro
+# AirPods 3", "AirPods Pro - jen pouzdro".  "AirPods Pro 2 s pouzdrem" and
+# "AirPods + silikonové pouzdro" are complete sets.
+_AIRPODS_PART_RE = re.compile(
+    r"\b(?:lev[eay]|prav[eay]|jedno|samotn[eay]|nahradni)\s+"
+    r"(?:sluchatk\w*|airpods?|pouzdr\w*)"
+    r"|^\W*(?:(?:originalni|nove|nabijeci|samotne|nahradni|apple)\s+){0,3}"
+    r"(?:pouzdro|case|krabicka)\s+(?:(?:na|pro|od|k)\s+)?air\s*pods?"
+    r"|\b(?:jen|pouze)\s+(?:nabijeci\s+)?(?:pouzdro|case|lev\w*|prav\w*|sluchatko)\b"
+    r"|\b(?:left|right)\s+(?:airpod|earbud)"
+)
+
+
 def _is_spare_part_title(title: str) -> bool:
     text = _fold_keep_punctuation(title)
+
+    if re.search(r"\bair\s*pods?\b", text) and _AIRPODS_PART_RE.search(text):
+        return True
 
     return bool(
         _PART_ANYWHERE_RE.search(text)
@@ -386,8 +404,8 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
     r"\baktivacn\w*\s+zam(?:ek|k\w*)",
     r"\bzapomenut\w*\s+(?:heslo|kod|pin|passcode)",
     r"\b(?:neznam|nevim)\s+(?:heslo|kod)",
-    r"\b(?:telefon|iphone)\s+(?:je\s+)?(?:zablokovan|zamcen)(?!i)\w*",
-    r"\b(?:zablokovan|zamcen)(?!i)\w*\s+(?:telefon|iphone)\b",
+    r"\b(?:telefon|iphone|ipad|tablet)\s+(?:je\s+)?(?:zablokovan|zamcen)(?!i)\w*",
+    r"\b(?:zablokovan|zamcen)(?!i)\w*\s+(?:telefon|iphone|ipad|tablet)\b",
 )
 
 

@@ -1338,6 +1338,46 @@ def _deal_already_announced(
     return price > min(previous) * (1 - DEAL_REPEAT_MIN_DROP)
 
 
+def _czk(value: int) -> str:
+    return f"{value:,}".replace(",", " ") + " Kč"
+
+
+def seller_message(
+    item: dict[str, Any],
+    negotiation: tuple[int, int] | None,
+) -> str | None:
+    """Czech first message for a classified ad (Aukro has a Buy button)."""
+    if str(item.get("platform") or "").lower() not in CLASSIFIED_PLATFORMS:
+        return None
+
+    title = re.sub(r"\s+", " ", str(item.get("title") or "")).strip()[:60]
+    offer = (
+        f" Nabídl bych {_czk(negotiation[0])}, pokud by to šlo."
+        if negotiation
+        else ""
+    )
+    return (
+        f"Dobrý den, je {title} ještě k dispozici?{offer} "
+        "Mohu si ho vyzvednout co nejdřív, případně poslat přes Zásilkovnu "
+        "na dobírku. Děkuji."
+    )
+
+
+def _seller_message_text(
+    item: dict[str, Any],
+    negotiation: tuple[int, int] | None,
+) -> str:
+    message = seller_message(item, negotiation)
+
+    if message is None:
+        return ""
+
+    return (
+        "✉️ Текст продавцу (нажмите, чтобы скопировать):\n"
+        f"<code>{_escape(message)}</code>\n\n"
+    )
+
+
 def _condition_text(item: dict[str, Any]) -> str:
     adjustment = assess_condition(item)
 
@@ -1420,6 +1460,7 @@ def _build_deal_message(
             if negotiation
             else ""
         )
+        + _seller_message_text(item, negotiation)
         + "Модель:\n"
         f"{_escape(item.get('normalized_model'))}\n\n"
         "Ликвидность:\n"

@@ -71,6 +71,12 @@ DEFAULT_QUERIES: tuple[str, ...] = (
     "iphone 16e", "iphone 17", "iphone 17 pro", "iphone 17 pro max",
     "iphone air", "iphone 18 pro", "iphone 18 pro max",
     "iphone se 2022",
+    # iPad
+    "ipad 9", "ipad 10", "ipad air 4", "ipad air 5", "ipad air m2",
+    "ipad mini 6", "ipad mini 7", "ipad pro 11 m1", "ipad pro 11 m2",
+    "ipad pro 11 m4", "ipad pro 12.9 m1", "ipad pro 12.9 m2",
+    # AirPods
+    "airpods pro 2", "airpods pro", "airpods 3", "airpods 4", "airpods max",
     # MacBook
     "macbook air m1", "macbook air m2", "macbook air m3", "macbook air m4",
     "macbook pro m1", "macbook pro m1 pro", "macbook pro m2",

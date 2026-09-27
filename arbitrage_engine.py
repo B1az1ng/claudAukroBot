@@ -42,7 +42,7 @@ MIN_PLAUSIBLE_PRICE_RATIO = 0.1
 # has no reason to hard-reject them.
 _TARGET_LISTING_RE = re.compile(
     r"\b(?:"
-    r"iphone|macbook|notebook|laptop|ultrabook|"
+    r"iphone|ipad|air\s*pods?|macbook|notebook|laptop|ultrabook|"
     r"acer|aspire|travelmate|nitro|predator|"
     r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|"
     r"asus|rog|tuf|vivobook|zenbook|expertbook|"
@@ -73,7 +73,7 @@ _AMBIGUOUS_SERIES_RE = re.compile(
 # whose model cannot be normalized deserves a Telegram manual review.
 _STRONG_DEVICE_TITLE_RE = re.compile(
     r"\b(?:"
-    r"iphone|macbook|notebook|laptop|ultrabook|"
+    r"iphone|ipad|air\s*pods?|macbook|notebook|laptop|ultrabook|"
     r"aspire|travelmate|nitro|predator|"
     r"thinkpad|thinkbook|legion|loq|ideapad|"
     r"rog|tuf|vivobook|zenbook|expertbook|"
@@ -377,6 +377,18 @@ def price_group_is_specific(model_key: str) -> bool:
     if tokens[0] == "iphone":
         return any(token.endswith(("gb", "tb")) for token in tokens)
 
+    if tokens[0] == "ipad":
+        # Line/generation or chip AND storage: "ipad air 5 64gb".
+        return len(tokens) >= 3 and any(
+            re.fullmatch(r"\d+(?:gb|tb)", token) for token in tokens
+        ) and any(
+            re.fullmatch(r"(?:\d{1,2}|m[1-5]|20\d\d)", token) for token in tokens[1:]
+        )
+
+    if tokens[0] == "airpods":
+        # "airpods pro" alone mixes Pro 1 and Pro 2 (1 500 vs 4 000 CZK).
+        return tokens[-1] == "max" or tokens[-1].isdigit()
+
     if tokens[0] == "macbook":
         has_chip = any(
             re.fullmatch(r"(?:m[1-5]|i[3579](?:-\S+)?)", token)
@@ -585,7 +597,7 @@ def assess_liquidity(
 
     # pooled=True: the price will be asked for the whole PRICE GROUP, which
     # ignores RAM/SSD of Windows laptops, so their absence costs nothing.
-    if pooled and not key.startswith(("iphone ", "macbook ")):
+    if pooled and not key.startswith(("iphone ", "macbook ", "ipad", "airpods")):
         ram = storage = True
 
     score = 30
@@ -600,6 +612,14 @@ def assess_liquidity(
         else:
             score -= 30
             reasons.append("не указана память iPhone")
+
+    elif key.startswith(("ipad", "airpods")):
+        complete = price_group_is_specific(key)
+        score = 80 if key.startswith("airpods") else 78
+        reasons.append("Apple — ликвидная категория")
+        if not complete:
+            score -= 25
+            reasons.append("не указано поколение/память")
 
     elif key.startswith("macbook "):
         score = 80
