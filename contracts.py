@@ -108,6 +108,10 @@ class ScrapedItem:
     seller_rating: float | None = None
     seller_reviews: int | None = None
 
+    # Stable account id where the site exposes one (Bazos); counts one
+    # seller once in market price samples.
+    seller_id: str | None = None
+
     def __post_init__(self) -> None:
         _validate_non_empty_string(self.platform, "platform")
         _validate_non_empty_string(self.item_id, "item_id")

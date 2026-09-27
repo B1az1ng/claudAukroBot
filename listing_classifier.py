@@ -288,6 +288,11 @@ _SOLD_OR_RESERVED_RE = re.compile(
 # "MacBook Air ... - oprava LCD displeje", "Opravy iPhone"
 _SERVICE_AD_RE = re.compile(r"\boprav[ay]\b|\bservis\s+(?:iphone|macbook|notebook)")
 
+# "bez opravy", "nikdy nebyl v oprave" describe the device, not a service.
+_NEGATED_REPAIR_RE = re.compile(
+    r"\b(?:bez|zadn[yaeo]\w*|nebyl\w*|nikdy|neni)\s+(?:\w+\s+){0,2}?oprav\w*"
+)
+
 _WANTED_AD_RE = re.compile(
     r"^(?:\W*)(?:koupim|koupime|kupim|shanim|sham|poptavam|"
     r"vykoupim|vykoupime|vykup|"
@@ -791,7 +796,7 @@ def classify_listing(
             reason="The seller marked the advert as sold or reserved.",
         )
 
-    if _SERVICE_AD_RE.search(title_text):
+    if _SERVICE_AD_RE.search(_NEGATED_REPAIR_RE.sub(" ", title_text)):
         return ClassificationResult(
             decision="reject",
             item_type="unknown",

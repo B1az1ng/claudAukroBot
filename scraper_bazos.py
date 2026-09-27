@@ -1003,6 +1003,7 @@ def _merge_listing(
             seller_name=card.seller_name,
             seller_rating=None,
             seller_reviews=None,
+            seller_id=card.seller_id,
         )
 
     # Same reason as for the title: the category scan re-writes the card
@@ -1050,6 +1051,7 @@ def _merge_listing(
         seller_reviews=(
             detail.seller_reviews
         ),
+        seller_id=card.seller_id,
     )
 
 

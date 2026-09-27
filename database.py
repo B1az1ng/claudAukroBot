@@ -205,8 +205,13 @@ def init_db() -> None:
                 seller_name TEXT,
                 seller_rating REAL,
                 seller_reviews INTEGER,
+                seller_id TEXT,
 
                 status TEXT NOT NULL DEFAULT 'new',
+
+                -- Bumped whenever an analysis input changes, so the engine
+                -- can tell that its snapshot of the listing became stale.
+                revision INTEGER NOT NULL DEFAULT 0,
 
                 risk_flags TEXT,
                 classification_reason TEXT,
@@ -395,6 +400,17 @@ def init_db() -> None:
         if "seller" not in observation_columns:
             conn.execute(
                 "ALTER TABLE market_observations ADD COLUMN seller TEXT"
+            )
+
+        if "seller_id" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE scraped_items ADD COLUMN seller_id TEXT"
+            )
+
+        if "revision" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE scraped_items "
+                "ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
             )
 
         if "url" not in existing_columns:
@@ -697,6 +713,7 @@ def upsert_scraped_item(
                     seller_name,
                     seller_rating,
                     seller_reviews,
+                    seller_id,
 
                     status,
 
@@ -714,7 +731,7 @@ def upsert_scraped_item(
                     ?, ?,
                     ?,
                     ?, ?,
-                    ?, ?, ?,
+                    ?, ?, ?, ?,
                     'new',
                     NULL,
                     NULL,
@@ -743,6 +760,7 @@ def upsert_scraped_item(
                     item.seller_name,
                     item.seller_rating,
                     item.seller_reviews,
+                    item.seller_id,
 
                     now,
                     now,
@@ -847,6 +865,8 @@ def upsert_scraped_item(
             else existing["seller_reviews"]
         )
 
+        effective_seller_id = item.seller_id or existing["seller_id"]
+
         effective_ends_at = (
             ends_at
             if ends_at is not None
@@ -888,6 +908,14 @@ def upsert_scraped_item(
         ):
             new_status = "new"
 
+        analysis_input_changed = (
+            fixed_price_changed
+            or auction_price_changed
+            or shipping_price_changed
+            or platform_fee_changed
+            or classification_input_changed
+        )
+
         normalized_model = existing["normalized_model"]
         risk_flags = existing["risk_flags"]
         classification_reason = (
@@ -927,8 +955,10 @@ def upsert_scraped_item(
                 seller_name = ?,
                 seller_rating = ?,
                 seller_reviews = ?,
+                seller_id = ?,
 
                 status = ?,
+                revision = revision + ?,
 
                 risk_flags = ?,
                 classification_reason = ?,
@@ -958,8 +988,10 @@ def upsert_scraped_item(
                 effective_seller_name,
                 effective_seller_rating,
                 effective_seller_reviews,
+                effective_seller_id,
 
                 new_status,
+                1 if analysis_input_changed else 0,
 
                 risk_flags,
                 classification_reason,
@@ -1129,6 +1161,33 @@ def update_item_status(
             raise KeyError(
                 f"scraped item {db_id} does not exist"
             )
+
+
+def reopen_if_changed(
+    db_id: int,
+    revision: int,
+) -> bool:
+    """Send a listing back to analysis if it changed after ``revision``.
+
+    The engine decides on a snapshot read at the start of its cycle; a price
+    cut stored by a scraper meanwhile would otherwise be overwritten by a
+    decision about the old price and never analysed.
+    """
+    _validate_positive_id(db_id, "db_id")
+
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE scraped_items
+            SET status = 'new'
+            WHERE id = ?
+              AND revision != ?
+              AND status != 'new'
+            """,
+            (db_id, int(revision)),
+        )
+
+    return cursor.rowcount > 0
 
 
 def set_normalized_model(
@@ -2305,7 +2364,7 @@ def get_market_samples(
         rows = conn.execute(
             """
             SELECT platform, item_id, normalized_model, buy_now_price,
-                   seller_name, title, condition
+                   seller_name, seller_id, title, condition
             FROM scraped_items
             WHERE buy_now_price IS NOT NULL
               AND buy_now_price > 0
@@ -2327,11 +2386,14 @@ def get_market_samples(
             continue
 
         key = (row["platform"], row["item_id"], "ask")
-        seller = (
-            f"{row['platform']}:name:{row['seller_name'].casefold()}"
-            if row["seller_name"]
-            else None
-        )
+        # Same identity as market_builder observations ("bazos:id:<id>"),
+        # otherwise one dealer counted as two sellers.
+        if row["seller_id"]:
+            seller = f"{row['platform']}:id:{row['seller_id']}"
+        elif row["seller_name"]:
+            seller = f"{row['platform']}:name:{row['seller_name'].casefold()}"
+        else:
+            seller = None
 
         if key in samples:
             if not samples[key].get("seller") and seller:

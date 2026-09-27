@@ -1073,12 +1073,31 @@ _CPU_IN_KEY_RE = re.compile(
 )
 
 
+# Gaming series: one series spans RTX 3050 ... RTX 3080 machines, so the
+# GPU (or a model code that implies it) defines the price level.
+GAMING_SERIES_RE = re.compile(
+    r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
+    r"katana|cyborg|raider|vector|stealth|alienware)\b"
+)
+
+_SPEC_TOKEN_RE = re.compile(r"(?:rtx|gtx|rx|arc|ryzen|core|i[3579](?:-\S+)?)")
+
+
+def _looks_like_model_code(token: str) -> bool:
+    return bool(
+        re.search(r"\d", token)
+        and re.search(r"[a-z]", token)
+        and len(token) >= 5
+    )
+
+
 def _laptop_group_key(model_key: str) -> str:
     """Windows laptop price group.
 
-    Gaming laptops are priced mainly by series + GPU ("lenovo legion 5
-    rtx 3060"), others by series + CPU; RAM/SSD and model codes are
-    dropped.  Without a GPU/CPU the series + model code is kept.
+    Gaming laptops are priced by series + GPU ("lenovo legion 5 rtx 3060")
+    or, without a GPU, by series + model code (G513IM, 15ACH6H imply the
+    GPU); others by series + CPU.  RAM/SSD are dropped.  Without a GPU/CPU
+    the series + model code is kept.
     """
     gpu = _GPU_IN_KEY_RE.search(model_key)
     cpu = _CPU_IN_KEY_RE.search(model_key)
@@ -1089,15 +1108,28 @@ def _laptop_group_key(model_key: str) -> str:
     for token in tokens:
         if (
             _CAPACITY_TOKEN_RE.fullmatch(token)
-            or re.fullmatch(r"(?:rtx|gtx|rx|arc|ryzen|core|i[3579](?:-\S+)?)", token)
-            or (re.search(r"\d", token) and re.search(r"[a-z]", token) and len(token) >= 5)
+            or _SPEC_TOKEN_RE.fullmatch(token)
+            or _looks_like_model_code(token)
         ):
             break
         head.append(token)
 
+    rest = tokens[len(head):]
+    model_code = (
+        rest[0]
+        if rest
+        and _looks_like_model_code(rest[0])
+        and not _SPEC_TOKEN_RE.fullmatch(rest[0])
+        and not _CAPACITY_TOKEN_RE.fullmatch(rest[0])
+        else None
+    )
+
     # A brand alone ("lenovo rtx 5070") is too vague to pool prices.
     if len(head) >= 2 and gpu:
         return " ".join(head + [gpu.group(0)])
+
+    if len(head) >= 2 and model_code and GAMING_SERIES_RE.search(model_key):
+        return " ".join(head + [model_code])
 
     if len(head) >= 2 and cpu:
         return " ".join(head + [cpu.group(0)])

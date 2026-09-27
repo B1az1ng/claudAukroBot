@@ -462,6 +462,29 @@ def _extract_offer_prices(
     )
 
 
+_RELATIVE_UNIT_RE = re.compile(
+    r"(\d+)\s*(den|dny|dni|dní|hodin[ay]?|minut[ay]?|sekund[ay]?)\b",
+    re.IGNORECASE,
+)
+
+_RELATIVE_END_RE = re.compile(
+    r"(?:končí|konci)\s+za\s+"
+    r"(?P<run>(?:\d+\s*(?:den|dny|dni|dní|hodin[ay]?|minut[ay]?|sekund[ay]?)"
+    r"\b[\s,]*(?:a\s+)?)+)",
+    re.IGNORECASE,
+)
+
+_RELATIVE_UNITS = {
+    "den": "days",
+    "dny": "days",
+    "dni": "days",
+    "dní": "days",
+    "hod": "hours",
+    "min": "minutes",
+    "sek": "seconds",
+}
+
+
 def parse_aukro_end_time(
     text: str,
     *,
@@ -558,39 +581,22 @@ def parse_aukro_end_time(
             seconds=int(compact.group("second") or 0),
         )
 
-    units = {
-        "days": (
-            r"(\d+)\s*"
-            r"(?:den|dny|dni|dní)"
-        ),
-        "hours": (
-            r"(\d+)\s*"
-            r"(?:hodina|hodiny|hodin)"
-        ),
-        "minutes": (
-            r"(\d+)\s*"
-            r"(?:minuta|minuty|minut)"
-        ),
-        "seconds": (
-            r"(\d+)\s*"
-            r"(?:sekunda|sekundy|sekund)"
-        ),
+    # Only the "N unit, N unit" run right after "Končí za": the page text
+    # also says e.g. "Vrácení do 30 dní" or "Odesílá do 24 hodin".
+    relative = _RELATIVE_END_RE.search(text)
+
+    if relative is None:
+        return None
+
+    values: dict[str, int] = {
+        "days": 0,
+        "hours": 0,
+        "minutes": 0,
+        "seconds": 0,
     }
 
-    values: dict[str, int] = {}
-
-    for key, pattern in units.items():
-        match = re.search(
-            pattern,
-            text,
-            re.IGNORECASE,
-        )
-
-        values[key] = (
-            int(match.group(1))
-            if match is not None
-            else 0
-        )
+    for number, unit in _RELATIVE_UNIT_RE.findall(relative.group("run")):
+        values[_RELATIVE_UNITS[unit.casefold()[:3]]] += int(number)
 
     if not any(values.values()):
         return None
@@ -1072,6 +1078,13 @@ def _ng_shipping_options_price(options: Any) -> int | None:
 
     for option in options:
         if not isinstance(option, dict):
+            continue
+
+        # Personal pickup is free but is not a delivery.
+        if any(
+            isinstance(value, str) and _PERSONAL_PICKUP_RE.search(value)
+            for value in option.values()
+        ):
             continue
 
         if option.get("freeOfCharge") is True:
@@ -1712,6 +1725,12 @@ def _parse_seller(
     return seller_name, rating, reviews
 
 
+_PERSONAL_PICKUP_RE = re.compile(
+    r"osobn[íi]\s+(?:převzetí|prevzeti|odběr|odber)|personal|pickup",
+    re.IGNORECASE,
+)
+
+
 def _parse_shipping_price(
     values: list[str],
 ) -> int | None:
@@ -1725,6 +1744,14 @@ def _parse_shipping_price(
             "Sdilet nabidku",
         ),
     )
+
+    # Personal pickup ("Osobní převzetí zdarma / 0 Kč") is not what a
+    # remote purchase costs; only delivery options count.
+    section = [
+        value
+        for value in section
+        if not _PERSONAL_PICKUP_RE.search(value)
+    ]
 
     if not section:
         return None

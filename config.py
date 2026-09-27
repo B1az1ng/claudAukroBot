@@ -224,6 +224,8 @@ class Settings:
     # description) a moment later.  The engine waits for the description at
     # most this long, so "iCloud lock"/"nefunkční" in the text are not missed.
     detail_wait_minutes: float = 15.0
+    # Bazos shows no shipping price; buying remotely costs a parcel anyway.
+    bazos_shipping_estimate: int = 100
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -367,6 +369,9 @@ class Settings:
 
         if self.detail_wait_minutes < 0:
             raise ConfigError("DETAIL_WAIT_MINUTES cannot be negative")
+
+        if self.bazos_shipping_estimate < 0:
+            raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
 
         if self.similar_listing_days <= 0:
             raise ConfigError(
@@ -637,6 +642,11 @@ def load_settings() -> Settings:
             15.0,
             name="DETAIL_WAIT_MINUTES",
         ),
+        bazos_shipping_estimate=parse_int(
+            os.getenv("BAZOS_SHIPPING_ESTIMATE"),
+            100,
+            name="BAZOS_SHIPPING_ESTIMATE",
+        ),
     )
 
     settings.validate()
@@ -644,7 +654,20 @@ def load_settings() -> Settings:
     return settings
 
 
-SETTINGS = load_settings()
+# Exit code (sysexits EX_CONFIG) used by child services for configuration
+# errors.  main.py does not restart a child that exits with it, because a
+# restart cannot fix a wrong .env and would only create a crash loop.
+EXIT_CONFIG_ERROR = 78
+
+
+try:
+    SETTINGS = load_settings()
+except ConfigError as _exc:
+    # Raised while importing, i.e. before run_service() can catch it: exit
+    # with EX_CONFIG so the supervisor does not restart the service in a loop.
+    logging.basicConfig()
+    logging.getLogger(__name__).error("Configuration error: %s", _exc)
+    raise SystemExit(EXIT_CONFIG_ERROR) from _exc
 
 
 DATABASE_PATH = SETTINGS.database_path
@@ -714,6 +737,7 @@ MANUAL_REVIEW_NOTIFICATIONS = SETTINGS.manual_review_notifications
 MANUAL_PRICE_REQUESTS = SETTINGS.manual_price_requests
 SUSPICIOUS_PRICE_RATIO = SETTINGS.suspicious_price_ratio
 DETAIL_WAIT_MINUTES = SETTINGS.detail_wait_minutes
+BAZOS_SHIPPING_ESTIMATE = SETTINGS.bazos_shipping_estimate
 
 
 def require_telegram_config() -> None:
@@ -732,12 +756,6 @@ def configure_logging() -> None:
 
 def get_database_path() -> Path:
     return Path(DATABASE_PATH)
-
-
-# Exit code (sysexits EX_CONFIG) used by child services for configuration
-# errors.  main.py does not restart a child that exits with it, because a
-# restart cannot fix a wrong .env and would only create a crash loop.
-EXIT_CONFIG_ERROR = 78
 
 
 def run_service(main: Callable[[], None]) -> None:

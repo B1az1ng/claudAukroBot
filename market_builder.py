@@ -708,7 +708,9 @@ def run_forever() -> None:
         config.MARKET_REFRESH_HOURS,
     )
 
-    last_cleanup = 0.0
+    # None = run the daily maintenance right away.  (Comparing with 0.0 did
+    # not work: time.monotonic() counts from boot and may be < 24 h.)
+    last_daily: float | None = None
 
     try:
         changed, removed = refresh_model_keys()
@@ -721,13 +723,11 @@ def run_forever() -> None:
     except Exception:
         logger.exception("Re-deriving model keys failed")
 
-    recompute_all_auto_prices()
-
     with scraper_bazos.BazosClient() as bazos_client, scraper_aukro.AukroClient() as aukro_client:
         while True:
             due: list[str] = []
 
-            if time.monotonic() - last_cleanup > 24 * 3600:
+            if last_daily is None or time.monotonic() - last_daily > 24 * 3600:
                 try:
                     removed = database.cleanup_market_data(
                         keep_days=max(90, config.MARKET_SAMPLE_DAYS * 2)
@@ -736,7 +736,15 @@ def run_forever() -> None:
                         logger.info("Removed %d old market observation(s)", removed)
                 except Exception:
                     logger.exception("Market data cleanup failed")
-                last_cleanup = time.monotonic()
+
+                # Every stored price, also of groups no current query
+                # touches: prices without recent data are removed.
+                try:
+                    recompute_all_auto_prices()
+                except Exception:
+                    logger.exception("Daily price re-evaluation failed")
+
+                last_daily = time.monotonic()
 
             try:
                 due = database.get_due_market_queries(

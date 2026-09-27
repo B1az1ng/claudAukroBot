@@ -21,6 +21,7 @@ import database
 import price_lookup
 from normalizer import normalize_model, price_group_key
 from arbitrage_engine import (
+    _get_shipping_price,
     _is_stale,
     assess_liquidity,
     auction_is_viable,
@@ -297,20 +298,8 @@ def _effective_platform_fee(
 def _shipping_price(
     item: dict[str, Any],
 ) -> int:
-    value = item.get(
-        "shipping_price"
-    )
-
-    try:
-        return max(
-            0,
-            int(value or 0),
-        )
-    except (
-        TypeError,
-        ValueError,
-    ):
-        return 0
+    # Same rule as arbitrage_engine._get_shipping_price (Bazos estimate).
+    return _get_shipping_price(item)
 
 
 def _preferred_listing_price(
@@ -1245,7 +1234,14 @@ def _build_deal_message(
         "Цена товара: "
         f"<b>{_money(item.get('buy_now_price'))}</b>\n"
         "Доставка: "
-        f"{_money(_shipping_price(item))}\n"
+        f"{_money(_shipping_price(item))}"
+        + (
+            " (оценка)"
+            if str(item.get("platform") or "").lower() == "bazos"
+            and _shipping_price(item) != int(item.get("shipping_price") or 0)
+            else ""
+        )
+        + "\n"
         "Комиссия: "
         f"{_money(_effective_platform_fee(item))}\n\n"
         "Итого закупка: "

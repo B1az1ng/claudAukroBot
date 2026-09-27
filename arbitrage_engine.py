@@ -19,7 +19,7 @@ from contracts import (
     ReferencePrice,
 )
 from listing_classifier import classify_listing
-from normalizer import normalize_model, price_group_key
+from normalizer import GAMING_SERIES_RE, normalize_model, price_group_key
 
 
 logger = logging.getLogger(__name__)
@@ -155,9 +155,20 @@ def _get_platform_fee(
 def _get_shipping_price(
     item: dict[str, Any],
 ) -> int:
-    return _as_non_negative_int(
+    shipping = _as_non_negative_int(
         item.get("shipping_price")
     )
+
+    # Bazos shows no shipping price (stored as 0 = unknown).
+    if str(item.get("platform") or "").lower() == "bazos":
+        return max(
+            shipping,
+            _as_non_negative_int(
+                getattr(config, "BAZOS_SHIPPING_ESTIMATE", 0)
+            ),
+        )
+
+    return shipping
 
 
 def _seller_review_threshold() -> int:
@@ -296,12 +307,6 @@ def _has_model_code(group: str) -> bool:
     )
 
 
-_GAMING_SERIES_RE = re.compile(
-    r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
-    r"katana|cyborg|raider|vector|stealth|alienware)\b"
-)
-
-
 def price_group_is_specific(model_key: str) -> bool:
     """Does the PRICE GROUP of a model identify a price level?
 
@@ -337,7 +342,7 @@ def price_group_is_specific(model_key: str) -> bool:
     if len(group.split()) < 3:
         return False
 
-    if _GAMING_SERIES_RE.search(group):
+    if GAMING_SERIES_RE.search(group):
         # One gaming series spans RTX 3050 ... RTX 3080 at 15-35k CZK; the
         # CPU alone does not identify the price level, the GPU does.
         return _has_gpu(group) or (
@@ -506,7 +511,7 @@ def assess_liquidity(
         score += 5 if storage else -10
 
     else:
-        gaming = bool(_GAMING_SERIES_RE.search(key))
+        gaming = bool(GAMING_SERIES_RE.search(key))
         premium_business = bool(re.search(
             r"\b(?:thinkpad|latitude|elitebook|probook|xps|zbook)\b",
             key,
@@ -1354,6 +1359,14 @@ def process_pending_items() -> int:
             process_item(
                 item
             )
+
+            # A scraper may have changed the listing (e.g. a price cut)
+            # while this snapshot was analysed: analyse it again.
+            if isinstance(item.get("revision"), int):
+                database.reopen_if_changed(
+                    int(item["id"]),
+                    item["revision"],
+                )
 
         except sqlite3.OperationalError:
             # Transient lock/IO problem: keep status "new" and retry.
