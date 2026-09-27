@@ -37,13 +37,27 @@ DEFAULT_LOW_SELLER_REVIEW_THRESHOLD = 3
 _TARGET_LISTING_RE = re.compile(
     r"\b(?:"
     r"iphone|macbook|notebook|laptop|ultrabook|"
-    r"acer|aspire|travelmate|nitro|predator|swift|"
-    r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|yoga|"
+    r"acer|aspire|travelmate|nitro|predator|"
+    r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|"
     r"asus|rog|tuf|vivobook|zenbook|expertbook|"
     r"hp|omen|victus|elitebook|probook|zbook|"
-    r"dell|xps|latitude|inspiron|precision|alienware|"
-    r"msi|katana|cyborg|raider|vector|stealth"
+    r"dell|xps|latitude|inspiron|alienware|"
+    r"msi"
     r")\b",
+    re.IGNORECASE,
+)
+
+# Series names that are also ordinary words or other products ("Suzuki
+# Swift", "yoga mat", "Modern" furniture, "Stealth" games).  They identify a
+# laptop only next to their brand or a laptop-specific suffix.
+_AMBIGUOUS_SERIES_RE = re.compile(
+    r"\b(?:"
+    r"acer\s+swift|swift\s+(?:go|edge|x\b|[1357]\b(?![.,]\d))|"
+    r"lenovo\s+yoga|yoga\s+(?:slim|pro|book|\d)|"
+    r"dell\s+precision|precision\s+\d{4}|"
+    r"msi\s+(?:katana|cyborg|raider|vector|stealth|prestige|modern)|"
+    r"(?:katana|cyborg|raider|vector|stealth|prestige|modern)\s+\d{2}\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -54,12 +68,11 @@ _TARGET_LISTING_RE = re.compile(
 _STRONG_DEVICE_TITLE_RE = re.compile(
     r"\b(?:"
     r"iphone|macbook|notebook|laptop|ultrabook|"
-    r"aspire|travelmate|nitro|predator|swift|"
-    r"thinkpad|thinkbook|legion|loq|ideapad|yoga|"
+    r"aspire|travelmate|nitro|predator|"
+    r"thinkpad|thinkbook|legion|loq|ideapad|"
     r"rog|tuf|vivobook|zenbook|expertbook|"
     r"omen|victus|elitebook|probook|zbook|envy|pavilion|spectre|"
-    r"xps|latitude|inspiron|precision|alienware|vostro|"
-    r"katana|cyborg|raider|vector|stealth|prestige|modern"
+    r"xps|latitude|inspiron|alienware|vostro"
     r")\b",
     re.IGNORECASE,
 )
@@ -82,21 +95,45 @@ _OTHER_PRODUCT_TITLE_RE = re.compile(
 # "Velikost operacni pameti 12 – 15 GB" or "Kapacita disku 250 GB az 499 GB".
 # A range is never an exact spec and must not end up in model_key.
 _SPEC_RANGE_RE = re.compile(
-    r"\d+(?:[.,]\d+)?\s*(?:gb|tb|ghz|mhz|\"|″)?\s*"
+    r"(?P<low>\d+(?:[.,]\d+)?)\s*(?P<low_unit>gb|tb|ghz|mhz|\"|″)?\s*"
     r"(?:–|—|−|-|až|az|do)\s*"
-    r"\d+(?:[.,]\d+)?\s*(?:gb|tb|ghz|mhz|\"|″)",
+    r"(?P<high>\d+(?:[.,]\d+)?)\s*(?P<high_unit>gb|tb|ghz|mhz|\"|″)",
     re.IGNORECASE,
 )
 
+# "12 – 15 GB" and "250 GB az 499 GB" are ranges; "16 GB - 512 GB" is RAM
+# followed by storage.  A range has ordered bounds of the same magnitude.
+_SPEC_RANGE_MAX_RATIO = 4.0
+
+
+def _range_value(number: str, unit: str | None) -> float:
+    value = float(number.replace(",", "."))
+    if unit and unit.lower() == "tb":
+        value *= 1024
+    return value
+
+
+def _replace_spec_range(match: re.Match[str]) -> str:
+    low_unit = match.group("low_unit") or match.group("high_unit")
+    low = _range_value(match.group("low"), low_unit)
+    high = _range_value(match.group("high"), match.group("high_unit"))
+
+    if low <= 0 or high < low or high > low * _SPEC_RANGE_MAX_RATIO:
+        return match.group(0)
+
+    return " "
+
 
 def _strip_spec_ranges(text: str) -> str:
-    return _SPEC_RANGE_RE.sub(" ", text)
+    return _SPEC_RANGE_RE.sub(_replace_spec_range, text)
 
 
 # "Vymenim za Asus ROG s RTX 4070", "moznost vymeny za iPhone 15 Pro": the
 # model someone wants in exchange must not add specs to this listing.
 _TRADE_OFFER_RE = re.compile(
-    r"(?:vym[eě]n\w*|v[yý]m[eě]n\w*|swap|trade)\b[^.!?\n]{0,160}",
+    # Only an offer ("vyměním", "výměna za ..."), not "vyměněná baterie".
+    r"(?:vym[eě]n[ií]m\b|v[yý]m[eě]n\w*\s+za\b|"
+    r"mo[zž]nost\s+v[yý]m[eě]ny\b|swap\b|trade\b)[^.!?\n]{0,160}",
     re.IGNORECASE,
 )
 
@@ -370,7 +407,10 @@ def _looks_like_target_listing(
     title = str(item.get("title") or "")
     description = str(item.get("description") or "")
     text = f"{title} {description[:1200]}"
-    return bool(_TARGET_LISTING_RE.search(text))
+    return bool(
+        _TARGET_LISTING_RE.search(text)
+        or _AMBIGUOUS_SERIES_RE.search(text)
+    )
 
 
 def _iphone_identity(model_key: str) -> tuple[str, ...]:
@@ -404,6 +444,46 @@ def _description_mentions_other_iphone(
             return True
 
     return False
+
+
+_GPU_IN_TEXT_RE = re.compile(
+    r"\b(rtx|gtx)\s*(\d{3,4})(?:\s*(ti|super))?\b",
+    re.IGNORECASE,
+)
+
+
+def _gpus(text: str) -> set[str]:
+    return {
+        " ".join(part.lower() for part in match.groups() if part)
+        for match in _GPU_IN_TEXT_RE.finditer(text)
+    }
+
+
+def _description_mentions_other_laptop(
+    title_key: str,
+    description: str,
+) -> bool:
+    """True when free text describes a different laptop of the series.
+
+    "Driv jsem mel Legion 7 RTX 3080 32GB 1TB" under a "Legion 5 RTX 3060"
+    title must not lend its RAM/SSD to this listing.
+    """
+    title_gpus = _gpus(title_key)
+    if title_gpus and _gpus(description) - title_gpus:
+        return True
+
+    description_key = normalize_model(description[:1800])
+    if description_key is None:
+        return False
+
+    title_parts = title_key.split()
+    description_parts = description_key.split()
+    size = min(3, len(title_parts), len(description_parts))
+
+    return (
+        title_parts[:2] == description_parts[:2]
+        and title_parts[:size] != description_parts[:size]
+    )
 
 
 def _normalize_item_model(item: dict[str, Any]) -> str | None:
@@ -466,6 +546,12 @@ def _normalize_item_model(item: dict[str, Any]) -> str | None:
     if (
         title_parts[:prefix_len]
         != combined_parts[:prefix_len]
+    ):
+        return title_key
+
+    if not title_key.startswith("iphone ") and (
+        not set(title_parts) <= set(combined_parts)
+        or _description_mentions_other_laptop(title_key, description)
     ):
         return title_key
 
@@ -990,7 +1076,10 @@ def _worth_manual_review(
     """
     title = str(item.get("title") or "")
 
-    if not _STRONG_DEVICE_TITLE_RE.search(title):
+    if not (
+        _STRONG_DEVICE_TITLE_RE.search(title)
+        or _AMBIGUOUS_SERIES_RE.search(title)
+    ):
         return False
 
     if (
@@ -1349,6 +1438,12 @@ def _awaiting_detail(
     return current - first_seen < timedelta(minutes=minutes)
 
 
+# A deterministic OperationalError ("no such column" after a failed
+# migration) would otherwise be retried every few seconds forever.
+MAX_DB_ERROR_RETRIES = 5
+_db_error_retries: dict[int, int] = {}
+
+
 def process_pending_items() -> int:
     items = [
         item
@@ -1380,12 +1475,32 @@ def process_pending_items() -> int:
                     item["revision"],
                 )
 
+            _db_error_retries.pop(item.get("id"), None)
+            processed += 1
+
         except sqlite3.OperationalError:
-            # Transient lock/IO problem: keep status "new" and retry.
-            logger.exception(
-                "Database error while analysing db_id=%r; will retry",
-                item.get("id"),
-            )
+            # Transient lock/IO problem: keep status "new" and retry, but
+            # only a bounded number of times.
+            attempts = _db_error_retries.get(item.get("id"), 0) + 1
+            _db_error_retries[item.get("id")] = attempts
+
+            if attempts >= MAX_DB_ERROR_RETRIES:
+                logger.exception(
+                    "Database error while analysing db_id=%r; "
+                    "giving up after %d attempts",
+                    item.get("id"),
+                    attempts,
+                )
+                _db_error_retries.pop(item.get("id"), None)
+                _park_failed_item(item)
+            else:
+                logger.exception(
+                    "Database error while analysing db_id=%r; "
+                    "will retry (%d/%d)",
+                    item.get("id"),
+                    attempts,
+                    MAX_DB_ERROR_RETRIES,
+                )
 
         except Exception:
             logger.exception(
@@ -1402,9 +1517,6 @@ def process_pending_items() -> int:
             # 5-10 seconds forever.  Park the item; a price/text change
             # from the scraper will reset it to "new" again.
             _park_failed_item(item)
-
-        finally:
-            processed += 1
 
     return processed
 
