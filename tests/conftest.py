@@ -137,3 +137,12 @@ def _opt_in_features_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "MANUAL_REVIEW_NOTIFICATIONS", True, raising=False)
     monkeypatch.setattr(config, "MANUAL_PRICE_REQUESTS", True, raising=False)
     monkeypatch.setattr(config, "DETAIL_WAIT_MINUTES", 0.0, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _default_auction_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Auction tests assume the built-in 60/15/5 reminders, whatever the
+    local .env sets (e.g. AUCTION_NOTIFY_MINUTES=10 from .env.example)."""
+    import config
+
+    monkeypatch.setattr(config, "AUCTION_NOTIFY_MINUTES", [60, 15, 5], raising=False)
