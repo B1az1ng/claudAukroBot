@@ -240,6 +240,7 @@ class DealAnalysis:
 
     is_interesting: bool
     reason: str
+    failed_checks: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (

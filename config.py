@@ -226,6 +226,10 @@ class Settings:
     detail_wait_minutes: float = 15.0
     # Bazos shows no shipping price; buying remotely costs a parcel anyway.
     bazos_shipping_estimate: int = 100
+    # Fixed-price offers that miss only the profit/ROI/max-cost thresholds
+    # but reach this share of MIN_EXPECTED_PROFIT are written to
+    # logs/near_misses.jsonl (see near_miss.py).  0 disables the log.
+    near_miss_ratio: float = 0.6
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -369,6 +373,9 @@ class Settings:
 
         if self.detail_wait_minutes < 0:
             raise ConfigError("DETAIL_WAIT_MINUTES cannot be negative")
+
+        if not 0 <= self.near_miss_ratio < 1:
+            raise ConfigError("NEAR_MISS_RATIO must be >= 0 and < 1")
 
         if self.bazos_shipping_estimate < 0:
             raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
@@ -647,6 +654,11 @@ def load_settings() -> Settings:
             100,
             name="BAZOS_SHIPPING_ESTIMATE",
         ),
+        near_miss_ratio=parse_float(
+            os.getenv("NEAR_MISS_RATIO"),
+            0.6,
+            name="NEAR_MISS_RATIO",
+        ),
     )
 
     settings.validate()
@@ -738,6 +750,7 @@ MANUAL_PRICE_REQUESTS = SETTINGS.manual_price_requests
 SUSPICIOUS_PRICE_RATIO = SETTINGS.suspicious_price_ratio
 DETAIL_WAIT_MINUTES = SETTINGS.detail_wait_minutes
 BAZOS_SHIPPING_ESTIMATE = SETTINGS.bazos_shipping_estimate
+NEAR_MISS_RATIO = SETTINGS.near_miss_ratio
 
 
 def require_telegram_config() -> None:

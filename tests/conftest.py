@@ -146,3 +146,14 @@ def _default_auction_thresholds(monkeypatch: pytest.MonkeyPatch) -> None:
     import config
 
     monkeypatch.setattr(config, "AUCTION_NOTIFY_MINUTES", [60, 15, 5], raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_near_miss_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tests never append to the real logs/near_misses.jsonl."""
+    import near_miss
+
+    monkeypatch.setattr(near_miss, "NEAR_MISS_FILE", tmp_path / "near_misses.jsonl")

@@ -13,6 +13,7 @@ from typing import Any
 
 import config
 import database
+import near_miss
 from contracts import (
     ClassificationResult,
     DealAnalysis,
@@ -860,6 +861,7 @@ def calculate_fixed_deal(
         roi=roi,
         is_interesting=is_interesting,
         reason=reason,
+        failed_checks=tuple(failed),
     )
 
 
@@ -1337,6 +1339,8 @@ def process_item(
             )
 
             return
+
+        near_miss.record_if_near_miss(item, analysis)
 
     # ------------------------------------------------------------------
     # 6. Auction
