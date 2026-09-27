@@ -230,6 +230,10 @@ _DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
     r"\bnotebook\s+neni\s+soucasti\s+prodeje\b",
     r"\b(?:prodam|prodavam)\s+(?:(?:plne\s+)?(?:funkcni|originalni)\s+)?"
     r"(?:zakladni|matricni)\s+desk\w*",
+    r"\b(?:prodam|prodavam)\s+(?:(?:plne\s+|zcela\s+)?(?:funkcni|originalni|"
+    r"puvodni|novy|novou|nove|pouzity|pouzitou)\s+){0,2}"
+    r"(?:displej|oled|lcd|obrazovku|kameru|desku|logickou\s+desku|sasi|telo|"
+    r"zadni\s+sklo|face\s*id\s+modul)\b",
 )
 
 
@@ -239,14 +243,31 @@ _DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
 
 # Never part of a whole-device title.
 _PART_ANYWHERE_RE = re.compile(
-    r"\b(?:zakladni|matricni)\s+desk\w*|\bmotherboard\b|\blogic\s*board\b|"
-    r"\bpalmrest\b|\blcd\s+panel\b|\bdisplej\w*\s+modul\w*|\bflex\s+kabel\w*"
+    r"\b(?:zakladni|matricni|logick\w*)\s+desk\w*|\bmotherboard\b|"
+    r"\blogic\s*board\b|\bpalmrest\b|\blcd\s+panel\b|"
+    r"\bdisplej\w*\s+modul\w*|\bflex\s+kabel\w*|\bsasi\b|\bhousing\b|"
+    r"\bface\s*id\s+modul\w*|\bna\s+(?:soucast\w*|nd)\b|"
+    # "iPhone 15 Pro Max 256GB bez displeje": an incomplete device
+    r"\bbez\s+(?:displeje|displaye|lcd|obrazovky|(?:zakladni\s+)?desky)\b"
 )
 
 _PART_NOUNS = (
-    r"displej|display|lcd|obrazovka|klavesnice|"
+    r"displej|display|lcd|oled|obrazovka|klavesnice|"
     r"(?:zadni|spodni|horni)\s+(?:kryt|sklo)|kamera|reproduktor|touchpad|"
-    r"trackpad|panty|pant|chladic|ventilator|konektor"
+    r"trackpad|panty|pant|chladic|ventilator|konektor|deska|sasi|telo|"
+    r"housing|dily|soucastky"
+)
+
+# "OLED displej iPhone 15 Pro Max", "Sasi iPhone 15 Pro Max", "Telo ...":
+# the title STARTS with the part (qualifiers such as original/OLED/zadni
+# allowed before it).
+_PART_AT_START_RE = re.compile(
+    r"^\W*(?:(?:nova|novy|nove|originalni|original|orig|puvodni|nahradni|"
+    r"kompletni|funkcni|pouzity|pouzita|oled|amoled|lcd|incell|servisni|"
+    r"service|zadni|predni|horni|spodni|hlavni|logicka|zakladni|apple)\s+){0,4}"
+    r"(?:displej\w*|display|oled|lcd|obrazovk\w*|kamer\w*|sasi|ram|telo|"
+    r"housing|desk\w*|board|face\s*id|flex\w*|konektor\w*|reproduktor\w*|"
+    r"mikrofon\w*|tlacitk\w*|anten\w*|cip\w*|modul\w*)\b"
 )
 
 # "Lenovo Legion 5 RTX 3060 - displej": the part follows a dash, colon or
@@ -275,6 +296,7 @@ def _is_spare_part_title(title: str) -> bool:
 
     return bool(
         _PART_ANYWHERE_RE.search(text)
+        or _PART_AT_START_RE.search(text)
         or _PART_AFTER_SEPARATOR_RE.search(text)
         or _PART_AFTER_CAPACITY_RE.search(text)
     )
@@ -381,13 +403,22 @@ _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
     r"(?:blokovan\w*|zablokovan\w*|zamcen\w*)"
     r"(?:\s+(?:na|v|ve)\s+icloud\w*)?",
     r"\b(?:icloud|mdm|bios)\s+(?:lock\s+)?"
-    r"(?:free|volny|ciste|cisty|odhlasen\w*|neni|nema|zadny)\b",
+    r"(?:free|volny|ciste|cisty|odhlasen\w*|neprihlasen\w*|odemcen\w*|"
+    r"vypnut\w*|neni|nema|zadny|ok|clean|off)\b",
+    r"\b(?:odemcen\w*|cisty|ciste|volny)\s+(?:(?:z|na)\s+)?icloud\w*",
     r"\b(?:odhlaseny|odhlasen)\s+(?:z\s+)?icloud\w*",
     # "Aktivacni zamek vypnuty/deaktivovany", "vypnuty aktivacni zamek".
     r"\b(?:aktivacn\w*|activation)\s+(?:zam(?:ek|k\w*)|lock)\s+(?:je\s+)?"
     r"(?:vypnut\w*|deaktivovan\w*|odemcen\w*|neaktivn\w*|off|ne|zadny|neni)",
     r"\b(?:vypnut\w*|deaktivovan\w*)\s+(?:aktivacn\w*|activation)\s+"
     r"(?:zam(?:ek|k\w*)|lock)",
+)
+
+
+# BIOS/MDM phrases are removed before this check: they are firmware locks
+# that go to manual review below.
+_TITLE_LOCK_RE = re.compile(
+    r"\b(?:icloud|locked|(?:(?:za)?blokovan|zamcen)(?!i)\w*)\b"
 )
 
 
@@ -412,6 +443,8 @@ _BIOS_LOCK_PATTERNS: tuple[str, ...] = (
     r"\bbios\s+heslo\b",
     r"\bheslo\s+do\s+biosu\b",
     r"\bzamceny\s+bios\b",
+    r"\b(?:za)?blokovan\w*\s+bios\w*",
+    r"\bbios\w*\s+(?:je\s+)?(?:zamcen|blokovan|zablokovan)\w*",
 )
 
 
@@ -862,6 +895,21 @@ def classify_listing(
     # ------------------------------------------------------------------
 
     lock_text = _remove_negated_locks(combined_text)
+
+    # In a TITLE a bare "iCloud" / "blokovany" / "locked" (not "iCloud free",
+    # "neni blokovany") advertises a locked phone.
+    title_lock_text = _remove_negated_locks(title_text)
+
+    for pattern in (*_BIOS_LOCK_PATTERNS, *_MDM_PATTERNS):
+        title_lock_text = re.sub(pattern, " ", title_lock_text)
+
+    if _TITLE_LOCK_RE.search(title_lock_text):
+        return ClassificationResult(
+            decision="reject",
+            item_type=item_type,
+            risk_flags=_deduplicate(risk_flags + ["icloud_lock"]),
+            reason="The title indicates an iCloud/Activation Lock.",
+        )
 
     if _matches_any(
         lock_text,

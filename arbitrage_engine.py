@@ -1024,7 +1024,7 @@ def _unknown_model_should_request_price(
         or liquidity.score
         < config.MIN_LIQUIDITY_SCORE
     ):
-        logger.info(
+        logger.debug(
             (
                 "Skipping manual price request db_id=%s model=%s "
                 "liquidity=%d complete=%s"
