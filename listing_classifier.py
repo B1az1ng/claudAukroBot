@@ -241,7 +241,9 @@ _SERVICE_AD_RE = re.compile(r"\boprav[ay]\b|\bservis\s+(?:iphone|macbook|noteboo
 
 _WANTED_AD_RE = re.compile(
     r"^(?:\W*)(?:koupim|koupime|kupim|shanim|sham|poptavam|"
-    r"vykoupim|vykoupime|vykup|vymenim|vymena|"
+    r"vykoupim|vykoupime|vykup|"
+    # "Vymenim za ..." is a swap; "Vymenim/prodam", "Vymena i prodej" sell.
+    r"vymen(?:im|a)(?!\s+(?:(?:nebo|i|ci|a)\s+)?prod)|"
     # "Hledam noveho majitele / kupce" is a SELLING advert.
     r"hledam(?!\s+(?:noveho\s+)?(?:majitel\w*|kupc\w*|zajemc\w*|domov\w*)))\b"
 )
@@ -300,15 +302,16 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
     r"\bblokovany\s+icloud\b",
     r"\bicloud\s+blokovany\b",
     r"\bzamceny\s+icloud\b",
-    r"\bicloud\w*\s+(?:je\s+)?(?:zamcen\w*|blokovan\w*|zablokovan\w*|"
-    r"prihlasen\w*)",
-    r"\b(?:zamcen\w*|blokovan\w*|zablokovan\w*|prihlasen\w*)\s+"
+    # Adjectives only: "zablokovany", not the nouns "blokovani"/"prihlaseni".
+    r"\bicloud\w*\s+(?:je\s+)?(?:zamcen|blokovan|zablokovan|prihlasen)"
+    r"(?!i)\w*",
+    r"\b(?:zamcen|blokovan|zablokovan|prihlasen)(?!i)\w*\s+"
     r"(?:(?:na|v|ve|do)\s+)?icloud",
     r"\baktivacn\w*\s+zam(?:ek|k\w*)",
     r"\bzapomenut\w*\s+(?:heslo|kod|pin|passcode)",
     r"\b(?:neznam|nevim)\s+(?:heslo|kod)",
-    r"\b(?:telefon|iphone)\s+(?:je\s+)?(?:zablokovan|zamcen)\w*",
-    r"\b(?:zablokovan|zamcen)\w*\s+(?:telefon|iphone)\b",
+    r"\b(?:telefon|iphone)\s+(?:je\s+)?(?:zablokovan|zamcen)(?!i)\w*",
+    r"\b(?:zablokovan|zamcen)(?!i)\w*\s+(?:telefon|iphone)\b",
 )
 
 
@@ -326,6 +329,11 @@ _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
     r"\b(?:icloud|mdm|bios)\s+(?:lock\s+)?"
     r"(?:free|volny|ciste|cisty|odhlasen\w*|neni|nema|zadny)\b",
     r"\b(?:odhlaseny|odhlasen)\s+(?:z\s+)?icloud\w*",
+    # "Aktivacni zamek vypnuty/deaktivovany", "vypnuty aktivacni zamek".
+    r"\b(?:aktivacn\w*|activation)\s+(?:zam(?:ek|k\w*)|lock)\s+(?:je\s+)?"
+    r"(?:vypnut\w*|deaktivovan\w*|odemcen\w*|neaktivn\w*|off|ne|zadny|neni)",
+    r"\b(?:vypnut\w*|deaktivovan\w*)\s+(?:aktivacn\w*|activation)\s+"
+    r"(?:zam(?:ek|k\w*)|lock)",
 )
 
 

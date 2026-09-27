@@ -108,6 +108,8 @@ def test_suspicious_price_ratio_is_validated(monkeypatch: pytest.MonkeyPatch) ->
         ("iPhone 13 Pro 128GB", "iCloud zamčený.", "reject"),
         ("iPhone 13 Pro 128GB", "Blokovaný na iCloud.", "reject"),
         ("iPhone 13 Pro 128GB", "Přihlášený iCloud předchozího majitele.", "reject"),
+        ("iPhone 13 Pro 128GB", "Aktivační zámek zapnutý.", "reject"),
+        ("Výměna iPhone 13 za iPhone 14", "", "reject"),
         ("iPhone 13 Pro 128GB", "Prasklé sklo na displeji.", "manual_review"),
         ("iPhone 13 Pro 128GB", "Zadní sklo prasklé.", "manual_review"),
         ("iPhone 14 Pro 256GB", "Rozbitý displej.", "manual_review"),
@@ -142,6 +144,12 @@ def test_defective_or_fake_listing_is_not_accepted(
         "Nejde o repasovaný kus.",
         "Výměna možná za MacBook.",
         "Stav baterie 89 %.",
+        "Bez blokování na iCloud.",
+        "Přihlášení do iCloud si uděláte sami.",
+        "Aktivační zámek vypnutý.",
+        "Aktivační zámek je deaktivovaný.",
+        "Telefon není blokovaný na operátora.",
+        "Nové ochranné sklo, staré bylo prasklé.",
     ],
 )
 def test_intact_device_wording_is_accepted(description: str) -> None:
@@ -157,9 +165,12 @@ def test_intact_device_wording_is_accepted(description: str) -> None:
         "iPhone 13 Pro 128GB + kopie faktury",
         "iPhone 13 Pro 128GB originál, žádná replika",
         "iPhone 13 Pro 128GB - není to kopie",
+        "Vyměním/prodám iPhone 13 Pro 128GB",
+        "Vyměním nebo prodám iPhone 13 Pro 128GB",
+        "Výměna i prodej iPhone 13 Pro 128GB",
     ],
 )
-def test_original_device_is_not_a_replica(title: str) -> None:
+def test_selling_advert_is_not_rejected(title: str) -> None:
     assert classify_listing(title).decision == "accept"
 
 
