@@ -29,6 +29,7 @@ def summary_env(monkeypatch: pytest.MonkeyPatch, temp_database: Any) -> FakeBot:
     monkeypatch.setattr(notifier_bot.config, "DAILY_SUMMARY_HOUR", 21, raising=False)
     monkeypatch.setattr(notifier_bot.config, "AUKRO_URLS", ["https://aukro.cz/x"])
     monkeypatch.setattr(notifier_bot.config, "BAZOS_URLS", ["https://bazos.cz/x"])
+    monkeypatch.setattr(notifier_bot.config, "SBAZAR_URLS", [], raising=False)
     monkeypatch.setattr(notifier_bot, "_silent_platforms", set())
     return FakeBot()
 

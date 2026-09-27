@@ -85,6 +85,7 @@ def health(monkeypatch: pytest.MonkeyPatch) -> dict[str, datetime]:
     monkeypatch.setattr(notifier_bot.config, "SCRAPER_SILENCE_MINUTES", 60.0, raising=False)
     monkeypatch.setattr(notifier_bot.config, "AUKRO_URLS", ["https://aukro.cz/x"])
     monkeypatch.setattr(notifier_bot.config, "BAZOS_URLS", [])
+    monkeypatch.setattr(notifier_bot.config, "SBAZAR_URLS", [], raising=False)
     monkeypatch.setattr(notifier_bot, "_WORKER_STARTED_AT", NOW - timedelta(hours=5))
     monkeypatch.setattr(notifier_bot, "_silent_platforms", set())
     monkeypatch.setattr(notifier_bot.database, "get_last_seen_by_platform", lambda: seen)
