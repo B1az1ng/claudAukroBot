@@ -1,0 +1,143 @@
+"""Market-price adjustment for the condition stated in a listing.
+
+The reference price is the price of a typical used unit.  "Baterie 78 %"
+or "poškrábaný" is worth less, "jako nový, baterie 100 %, krabice" a bit
+more.  The adjustment is deliberately small and capped: text is a claim,
+not an inspection, and a bonus must never create a deal on its own.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+
+MIN_FACTOR = 0.80
+MAX_FACTOR = 1.05
+
+# "baterie 85 %", "kondice baterie: 85%", "stav baterie 85", "battery 85%",
+# "85 % baterie", "zdraví baterie 91 %".
+_BATTERY_RE = re.compile(
+    r"(?:"
+    r"(?:bateri[ea]|baterky|battery|kondice|zdrav[ií])"
+    r"[^\d\n]{0,25}?(?P<a>\d{2,3})\s*%?"
+    r"|(?P<b>\d{2,3})\s*%\s*(?:kondice\s+)?(?:bateri[ea]|baterky|battery)"
+    r")",
+    re.IGNORECASE,
+)
+
+_BATTERY_REPLACED_RE = re.compile(
+    r"(?:neorigin[aá]ln\w*\s+bateri|bateri\w*\s+(?:byla\s+)?(?:vym[eě]n[eě]n|m[eě]n[eě]n)"
+    r"|vym[eě]n[eě]n\w*\s+bateri|nov[aá]\s+bateri)",
+    re.IGNORECASE,
+)
+
+_LIKE_NEW_RE = re.compile(
+    r"\b(?:jako\s+nov[ýyáaéeí]|z[aá]nov\w*|top\s+stav|perfektn[ií]\s+stav|"
+    r"bez\s+(?:jak[ée]hokoliv\s+)?(?:po[sš]kr[aá]b[aá]n[ií]|[sš]r[aá]mu|vad)|"
+    r"like\s+new)",
+    re.IGNORECASE,
+)
+
+_WEAR_RE = re.compile(
+    r"\b(?:po[sš]kr[aá]ban\w*|[sš]kr[aá]banc\w*|od[eě]rk\w*|oprýsk\w*|"
+    r"opot[rř]eben\w*|[sš]r[aá]m\w*|\bd[ůu]lek\w*|prom[aá]čk\w*)",
+    re.IGNORECASE,
+)
+
+_NEGATED_WEAR_RE = re.compile(
+    r"\bbez\s+(?:jak[ée]hokoliv\s+)?(?:po[sš]kr[aá]b[aá]n[ií]|[sš]kr[aá]banc\w*|"
+    r"[sš]r[aá]m\w*|od[eě]rek)",
+    re.IGNORECASE,
+)
+
+_BOX_RE = re.compile(
+    r"\b(?:krabic\w*|origin[aá]ln[ií]\s+balen[ií]|kompletn[ií]\s+balen[ií])",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionAdjustment:
+    factor: float
+    reasons: tuple[str, ...]
+
+    @property
+    def is_neutral(self) -> bool:
+        return self.factor == 1.0
+
+
+NEUTRAL = ConditionAdjustment(1.0, ())
+
+
+def battery_percent(text: str) -> int | None:
+    """Lowest plausible battery health (%) stated in the text."""
+    values = []
+
+    for match in _BATTERY_RE.finditer(text):
+        value = int(match.group("a") or match.group("b"))
+
+        if 50 <= value <= 100:
+            values.append(value)
+
+    return min(values) if values else None
+
+
+def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
+    title = str(item.get("title") or "")
+    description = str(item.get("description") or "")
+    text = f"{title}\n{description[:3000]}"
+    model = str(item.get("normalized_model") or "").lower()
+    is_iphone = model.startswith("iphone") or "iphone" in title.lower()
+
+    factor = 1.0
+    reasons: list[str] = []
+
+    battery = battery_percent(text) if is_iphone else None
+    replaced = bool(_BATTERY_REPLACED_RE.search(text))
+
+    if battery is not None:
+        if battery < 80:
+            factor -= 0.10
+            reasons.append(f"батарея {battery}% (−10%)")
+        elif battery < 85:
+            factor -= 0.05
+            reasons.append(f"батарея {battery}% (−5%)")
+        elif battery >= 95 and not replaced:
+            factor += 0.02
+            reasons.append(f"батарея {battery}% (+2%)")
+
+    if is_iphone and replaced:
+        factor -= 0.03
+        reasons.append("батарея менялась (−3%)")
+
+    wear_text = _NEGATED_WEAR_RE.sub(" ", text)
+
+    if _WEAR_RE.search(wear_text):
+        factor -= 0.05
+        reasons.append("следы износа (−5%)")
+    elif _LIKE_NEW_RE.search(text):
+        factor += 0.03
+        reasons.append("как новый (+3%)")
+
+    if is_iphone and _BOX_RE.search(text):
+        factor += 0.01
+        reasons.append("с коробкой (+1%)")
+
+    factor = round(min(MAX_FACTOR, max(MIN_FACTOR, factor)), 3)
+
+    if factor == 1.0:
+        return NEUTRAL
+
+    return ConditionAdjustment(factor, tuple(reasons))
+
+
+def adjusted_market_price(market_price: int, item: dict[str, Any]) -> int:
+    """Market price for this listing's condition, rounded down to 100 CZK."""
+    adjustment = assess_condition(item)
+
+    if adjustment.is_neutral:
+        return market_price
+
+    return int(market_price * adjustment.factor) // 100 * 100

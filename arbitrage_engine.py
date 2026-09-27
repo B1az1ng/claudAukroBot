@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import dataclasses
 import math
 import sqlite3
 import random
@@ -14,6 +15,7 @@ from typing import Any
 import config
 import database
 import near_miss
+from condition import assess_condition
 from contracts import (
     ClassificationResult,
     DealAnalysis,
@@ -754,13 +756,34 @@ def calculate_total_cost(
     )
 
 
+def condition_adjusted_reference(
+    item: dict[str, Any],
+    reference: ReferencePrice,
+) -> ReferencePrice:
+    """Scale market price and max cost by the stated condition (battery,
+    wear, "jako nový").  See condition.py; neutral text changes nothing."""
+    adjustment = assess_condition(item)
+
+    if adjustment.is_neutral:
+        return reference
+
+    return dataclasses.replace(
+        reference,
+        market_price=int(reference.market_price * adjustment.factor) // 100 * 100,
+        max_total_cost=int(reference.max_total_cost * adjustment.factor) // 100 * 100,
+    )
+
+
 def calculate_fixed_deal(
     item: dict[str, Any],
     reference: ReferencePrice,
 ) -> DealAnalysis:
     """
     Calculate profitability for an immediately purchasable offer.
+
+    The market price is adjusted for the condition stated in the listing.
     """
+    reference = condition_adjusted_reference(item, reference)
     db_id = int(item["id"])
 
     buy_now_price = item.get(
@@ -880,6 +903,8 @@ def negotiation_prices(
 
     if asking is None:
         return None
+
+    reference = condition_adjusted_reference(item, reference)
 
     asking = int(asking)
     extras = _get_shipping_price(item) + _get_platform_fee(item)

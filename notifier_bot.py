@@ -19,6 +19,7 @@ from telebot import types
 import config
 import database
 import price_lookup
+from condition import assess_condition
 from normalizer import normalize_model, price_group_key
 from arbitrage_engine import (
     _get_shipping_price,
@@ -26,6 +27,7 @@ from arbitrage_engine import (
     assess_liquidity,
     auction_is_viable,
     calculate_fixed_deal,
+    condition_adjusted_reference,
     negotiation_prices,
 )
 
@@ -608,6 +610,10 @@ HELP_TEXT = (
     "<code>/price iPhone 15 Pro 256GB 17000 13500</code> — задать свою "
     "цену: рынок и макс. итоговая закупка (перекрывает авто-цену).\n\n"
     "<code>/stats</code> — сколько цен в базе.\n\n"
+    "<code>/sold 17500</code> — Reply на сообщение о сделке: вы продали "
+    "эту вещь за 17 500 Kč. Или <code>/sold iPhone 13 128GB 9800</code>. "
+    "Реальные продажи уточняют авто-цены.\n\n"
+    "<code>/sales</code> — ваши продажи и точность оценок бота.\n\n"
     "Ещё цену можно задать <b>Reply</b> на «Нужна цена модели»: "
     "<code>25000 19000</code>."
 )
@@ -736,9 +742,127 @@ def _build_check_message(query: str) -> tuple[str, str | None]:
     return text, model_key
 
 
+# "/sold 17500", "/sold 17 500" (reply) or "/sold iPhone 13 128GB 9800":
+# with a model the price is the last number, written without spaces.
+_SOLD_PRICE_RE = re.compile(
+    r"^(?:(?P<model>.+)\s+)?(?P<price>\d{3,7})\s*(?:k[čc]|czk)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _handle_sold_command(
+    bot: telebot.TeleBot,
+    argument: str,
+    reply_message_id: int | None,
+) -> None:
+    argument = argument.strip()
+    if re.fullmatch(r"\d{1,3}(?:[ \u00a0]\d{3})+", argument):
+        argument = re.sub(r"\s", "", argument)
+    match = _SOLD_PRICE_RE.match(argument)
+    price = int(re.sub(r"\s", "", match.group("price"))) if match else 0
+    model_text = (match.group("model") or "").strip() if match else ""
+
+    item = None
+    if reply_message_id is not None and not model_text:
+        item = database.get_item_by_notification_message(reply_message_id)
+
+    model_key = (
+        str(item.get("normalized_model") or "") if item else ""
+    ) or (normalize_model(model_text) if model_text else None)
+
+    if price < 100 or not model_key:
+        _send_html(
+            bot,
+            "❓ Формат: Reply на сообщение о сделке <code>/sold 17500</code>\n"
+            "или <code>/sold iPhone 13 128GB 9800</code>",
+        )
+        return
+
+    reference = database.get_reference_price(model_key)
+    estimate = None
+    if reference is not None:
+        estimate = (
+            condition_adjusted_reference(item, reference).market_price
+            if item
+            else reference.market_price
+        )
+
+    group_key = price_group_key(model_key)
+    database.record_own_sale(
+        model_key=model_key,
+        group_key=group_key,
+        price=price,
+        estimate=estimate,
+        item_db_id=int(item["id"]) if item else None,
+        title=str(item.get("title")) if item else model_text,
+    )
+
+    refreshed = None
+    try:
+        import market_builder
+
+        refreshed = market_builder.refresh_group_price(group_key)
+    except Exception:
+        logger.exception("Auto price refresh after /sold failed for %s", group_key)
+
+    lines = [
+        "✅ <b>Продажа записана</b>",
+        f"{_escape(model_key)}: <b>{_money(price)}</b>",
+    ]
+    if estimate:
+        diff = price - estimate
+        lines.append(
+            f"Оценка бота была {_money(estimate)} "
+            f"({'+' if diff >= 0 else '−'}{_money(abs(diff))}, "
+            f"{diff / estimate:+.0%})"
+        )
+    info = database.get_reference_info(model_key)
+    if info is not None and info.get("source") != "auto":
+        lines.append(
+            "У модели ваша цена — она главнее авто-цены; "
+            "при необходимости обновите её через /price."
+        )
+    elif refreshed:
+        lines.append(f"Авто-цена теперь: {_money(refreshed['market_price'])}")
+
+    _send_html(bot, "\n".join(lines))
+
+
+def _handle_sales_command(bot: telebot.TeleBot) -> None:
+    sales = database.get_own_sales(10)
+
+    if not sales:
+        _send_html(bot, "Продаж пока нет. Отметьте продажу: Reply <code>/sold 17500</code>")
+        return
+
+    lines = ["💰 <b>Ваши продажи</b> (последние 10)"]
+    deviations = []
+    for sale in sales:
+        line = f"• {_escape(sale['model_key'])}: <b>{_money(sale['price'])}</b>"
+        if sale.get("estimate"):
+            deviation = (sale["price"] - sale["estimate"]) / sale["estimate"]
+            deviations.append(deviation)
+            line += f" (оценка {_money(sale['estimate'])}, {deviation:+.0%})"
+        lines.append(line)
+
+    if deviations:
+        average = sum(deviations) / len(deviations)
+        verdict = (
+            "бот занижает цены — пороги можно смелее"
+            if average > 0.05
+            else "бот завышает цены — будьте осторожнее"
+            if average < -0.05
+            else "оценки бота точные"
+        )
+        lines.append(f"\nСредняя разница с оценкой: <b>{average:+.0%}</b> — {verdict}")
+
+    _send_html(bot, "\n".join(lines))
+
+
 def _handle_command(
     bot: telebot.TeleBot,
     text: str,
+    reply_message_id: int | None = None,
 ) -> None:
     command, _, argument = text.partition(" ")
     # "/check@MyBot" in group chats.
@@ -759,6 +883,14 @@ def _handle_command(
 
     if command in {"/stats", "/statistika"}:
         _handle_stats_command(bot)
+        return
+
+    if command in {"/sold", "/prodano"}:
+        _handle_sold_command(bot, argument, reply_message_id)
+        return
+
+    if command in {"/sales", "/prodeje"}:
+        _handle_sales_command(bot)
         return
 
     if command in {"/start", "/help"}:
@@ -786,7 +918,12 @@ def handle_incoming_message(
         text = (getattr(message, "text", None) or "").strip()
 
         if text.startswith("/"):
-            _handle_command(bot, text)
+            replied_to = getattr(message, "reply_to_message", None)
+            _handle_command(
+                bot,
+                text,
+                getattr(replied_to, "message_id", None),
+            )
             return
 
         replied = getattr(
@@ -1199,6 +1336,19 @@ def _deal_already_announced(
     return price > min(previous) * (1 - DEAL_REPEAT_MIN_DROP)
 
 
+def _condition_text(item: dict[str, Any]) -> str:
+    adjustment = assess_condition(item)
+
+    if adjustment.is_neutral:
+        return ""
+
+    return (
+        "Учтено состояние: "
+        + _escape(", ".join(adjustment.reasons))
+        + "\n"
+    )
+
+
 def _build_deal_message(
     item: dict[str, Any],
     *,
@@ -1255,6 +1405,7 @@ def _build_deal_message(
             if model_key
             else ""
         )
+        + _condition_text(item)
         + "\n"
         "Расчётная прибыль: "
         f"<b>{_money(expected_profit)}</b>\n"

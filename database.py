@@ -366,6 +366,17 @@ def init_db() -> None:
                 blocked_until TIMESTAMP NOT NULL
             );
 
+            -- Your own resales (/sold in Telegram): the most reliable
+            -- market signal.  estimate = the bot's price at that moment.
+            CREATE TABLE IF NOT EXISTS own_sales (
+                id INTEGER PRIMARY KEY,
+                item_db_id INTEGER,
+                model_key TEXT NOT NULL,
+                price INTEGER NOT NULL,
+                estimate INTEGER,
+                sold_at TIMESTAMP NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pending_auction_results (
                 item_id TEXT PRIMARY KEY,
                 url TEXT NOT NULL,
@@ -2900,3 +2911,71 @@ def get_last_seen_by_platform() -> dict[str, datetime]:
         result[str(row["platform"]).lower()] = seen
 
     return result
+
+
+def get_item_by_notification_message(
+    telegram_message_id: int,
+) -> dict[str, Any] | None:
+    """Listing announced by the given Telegram message (deal/auction)."""
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT s.*
+            FROM notifications n
+            JOIN scraped_items s ON s.id = n.item_db_id
+            WHERE n.telegram_message_id = ?
+            ORDER BY n.id DESC
+            LIMIT 1
+            """,
+            (telegram_message_id,),
+        ).fetchone()
+
+    return _row_to_dict(row)
+
+
+def record_own_sale(
+    *,
+    model_key: str,
+    group_key: str,
+    price: int,
+    estimate: int | None,
+    item_db_id: int | None = None,
+    title: str | None = None,
+) -> int:
+    """Store a resale and feed it to market_builder as a 'sold' price."""
+    _validate_non_empty_string(model_key, "model_key")
+
+    if isinstance(price, bool) or not isinstance(price, int) or price <= 0:
+        raise ValueError("price must be a positive integer")
+
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO own_sales (item_db_id, model_key, price, estimate, sold_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (item_db_id, model_key, price, estimate, _utc_now()),
+        )
+        sale_id = int(cursor.lastrowid)
+
+    record_market_observation(
+        platform="own",
+        item_id=f"sale-{sale_id}",
+        kind="sold",
+        model_key=model_key,
+        group_key=group_key,
+        price=price,
+        title=title or model_key,
+    )
+
+    return sale_id
+
+
+def get_own_sales(limit: int = 20) -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM own_sales ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
