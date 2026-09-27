@@ -974,6 +974,8 @@ def auction_is_viable(
     if item.get("ends_at") is None:
         return False
 
+    reference = condition_adjusted_reference(item, reference)
+
     current_total = (
         calculate_auction_current_total(
             item

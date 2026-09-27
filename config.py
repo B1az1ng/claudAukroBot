@@ -233,6 +233,8 @@ class Settings:
     # Telegram warning when a platform with configured URLs has stored no
     # listing for this long (layout change, block).  0 disables it.
     scraper_silence_minutes: float = 60.0
+    # Hour (Prague time, 0-23) of the daily Telegram summary; -1 disables.
+    daily_summary_hour: int = 21
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -382,6 +384,9 @@ class Settings:
 
         if self.scraper_silence_minutes < 0:
             raise ConfigError("SCRAPER_SILENCE_MINUTES cannot be negative")
+
+        if not -1 <= self.daily_summary_hour <= 23:
+            raise ConfigError("DAILY_SUMMARY_HOUR must be -1 (off) or 0-23")
 
         if self.bazos_shipping_estimate < 0:
             raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
@@ -670,6 +675,11 @@ def load_settings() -> Settings:
             60.0,
             name="SCRAPER_SILENCE_MINUTES",
         ),
+        daily_summary_hour=parse_int(
+            os.getenv("DAILY_SUMMARY_HOUR"),
+            21,
+            name="DAILY_SUMMARY_HOUR",
+        ),
     )
 
     settings.validate()
@@ -763,6 +773,7 @@ DETAIL_WAIT_MINUTES = SETTINGS.detail_wait_minutes
 BAZOS_SHIPPING_ESTIMATE = SETTINGS.bazos_shipping_estimate
 NEAR_MISS_RATIO = SETTINGS.near_miss_ratio
 SCRAPER_SILENCE_MINUTES = SETTINGS.scraper_silence_minutes
+DAILY_SUMMARY_HOUR = SETTINGS.daily_summary_hour
 
 
 def require_telegram_config() -> None:

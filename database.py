@@ -366,6 +366,12 @@ def init_db() -> None:
                 blocked_until TIMESTAMP NOT NULL
             );
 
+            -- Small persistent flags (e.g. date of the last daily summary).
+            CREATE TABLE IF NOT EXISTS bot_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             -- Your own resales (/sold in Telegram): the most reliable
             -- market signal.  estimate = the bot's price at that moment.
             CREATE TABLE IF NOT EXISTS own_sales (
@@ -2979,3 +2985,57 @@ def get_own_sales(limit: int = 20) -> list[dict[str, Any]]:
         ).fetchall()
 
     return [dict(row) for row in rows]
+
+
+def get_state(key: str) -> str | None:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT value FROM bot_state WHERE key = ?", (key,)
+        ).fetchone()
+
+    return None if row is None else str(row["value"])
+
+
+def set_state(key: str, value: str) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO bot_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def get_activity_summary(since: datetime) -> dict[str, Any]:
+    """Counts for the daily Telegram summary since the given moment."""
+    since_db = since.astimezone(timezone.utc).isoformat()
+
+    with _connect() as conn:
+        new_by_platform = {
+            str(row["platform"]): int(row["n"])
+            for row in conn.execute(
+                "SELECT platform, COUNT(*) AS n FROM scraped_items "
+                "WHERE first_seen_at >= ? GROUP BY platform",
+                (since_db,),
+            )
+        }
+        notifications = {
+            str(row["kind"]): int(row["n"])
+            for row in conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM notifications "
+                "WHERE sent_at >= ? GROUP BY kind",
+                (since_db,),
+            )
+        }
+        sales = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT * FROM own_sales WHERE sold_at >= ? ORDER BY id",
+                (since_db,),
+            )
+        ]
+
+    return {
+        "new_by_platform": new_by_platform,
+        "notifications": notifications,
+        "sales": sales,
+    }

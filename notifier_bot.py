@@ -2136,6 +2136,10 @@ def _process_auction_outbox_row(
 
         return
 
+    # Same condition adjustment as fixed deals: "baterie 78 %" lowers
+    # the max bid.
+    reference = condition_adjusted_reference(item, reference)
+
     current_total = (
         _auction_current_total(
             item
@@ -2394,6 +2398,85 @@ def _maybe_check_scraper_health(bot: telebot.TeleBot) -> None:
         logger.exception("Scraper health check failed")
 
 
+# ---------------------------------------------------------------------------
+# F. Daily summary
+# ---------------------------------------------------------------------------
+
+DAILY_SUMMARY_STATE_KEY = "daily_summary_date"
+
+
+def build_daily_summary(now: datetime | None = None) -> str:
+    import near_miss
+
+    now = now or datetime.now(timezone.utc)
+    stats = database.get_activity_summary(now - timedelta(days=1))
+    new = stats["new_by_platform"]
+    sent = stats["notifications"]
+
+    listings = ", ".join(
+        f"{_PLATFORM_LABELS.get(p, p)} {n}" for p, n in sorted(new.items())
+    ) or "0"
+    lines = [
+        "📋 <b>Сводка за 24 часа</b>",
+        f"Новых объявлений: <b>{sum(new.values())}</b> ({_escape(listings)})",
+        f"Сделок отправлено: <b>{sent.get(DEAL_NOTIFICATION_KIND, 0)}</b>",
+        f"Напоминаний об аукционах: {sent.get(AUCTION_NOTIFICATION_KIND, 0)}",
+    ]
+
+    misses = near_miss.load_entries(days=1)
+    if misses:
+        best = max(misses, key=lambda r: r["expected_profit"])
+        lines.append(
+            f"Почти сделок: {len(misses)}, лучшая +{_money(best['expected_profit'])} "
+            f"({_escape(best.get('model_key'))})"
+        )
+
+    sales = stats["sales"]
+    if sales:
+        lines.append(
+            f"Ваших продаж: {len(sales)} на {_money(sum(s['price'] for s in sales))}"
+        )
+
+    problems = []
+    for platform in _configured_platforms():
+        label = _PLATFORM_LABELS.get(platform, platform)
+        cooldown = database.site_cooldown_seconds(platform)
+        if cooldown > 0:
+            problems.append(f"{label}: блокировка ещё {math.ceil(cooldown / 60)} мин")
+        elif platform in _silent_platforms:
+            problems.append(f"{label}: нет новых данных")
+        elif not new.get(platform):
+            problems.append(f"{label}: за сутки ни одного объявления")
+
+    lines.append(
+        "⚠️ " + _escape("; ".join(problems)) if problems else "✅ Скраперы работают"
+    )
+    return "\n".join(lines)
+
+
+def maybe_send_daily_summary(
+    bot: telebot.TeleBot,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    hour = int(getattr(config, "DAILY_SUMMARY_HOUR", -1))
+
+    if hour < 0:
+        return False
+
+    now = now or datetime.now(timezone.utc)
+    local = now.astimezone(PRAGUE_TIMEZONE)
+    today = local.date().isoformat()
+
+    if local.hour < hour or database.get_state(DAILY_SUMMARY_STATE_KEY) == today:
+        return False
+
+    # Mark first: a failing send must not turn into a message every cycle.
+    database.set_state(DAILY_SUMMARY_STATE_KEY, today)
+    _send_html(bot, build_daily_summary(now))
+    return True
+
+
 def run_worker_cycle(
     bot: telebot.TeleBot,
 ) -> None:
@@ -2415,6 +2498,11 @@ def run_worker_cycle(
     )
 
     _maybe_check_scraper_health(bot)
+
+    try:
+        maybe_send_daily_summary(bot)
+    except Exception:
+        logger.exception("Daily summary failed")
 
 
 def notification_worker(

@@ -157,3 +157,11 @@ def _isolated_near_miss_log(
     import near_miss
 
     monkeypatch.setattr(near_miss, "NEAR_MISS_FILE", tmp_path / "near_misses.jsonl")
+
+
+@pytest.fixture(autouse=True)
+def _no_daily_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker-cycle tests must not depend on the time of day."""
+    import config
+
+    monkeypatch.setattr(config, "DAILY_SUMMARY_HOUR", -1, raising=False)

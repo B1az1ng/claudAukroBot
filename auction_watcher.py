@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import database
+from arbitrage_engine import condition_adjusted_reference
 from contracts import ReferencePrice, ScrapedItem
 
 
@@ -594,6 +595,8 @@ def process_auction_item(
         )
 
         return False
+
+    reference = condition_adjusted_reference(item, reference)
 
     # ---------------------------------------------------------------
     # Current bid
