@@ -969,7 +969,9 @@ def test_iphone_description_cannot_upgrade_base_model_to_pro() -> None:
     item["description"] = (
         "128GB. Možná výměna za iPhone 15 Pro 128GB s doplatkem."
     )
-    assert arbitrage_engine._normalize_item_model(item) == "iphone 15"
+    # The trade offer is ignored: never "pro"; the phone's own "128GB." is
+    # still read.
+    assert arbitrage_engine._normalize_item_model(item) == "iphone 15 128gb"
 
 
 def test_iphone_description_can_add_storage_when_variant_is_same() -> None:

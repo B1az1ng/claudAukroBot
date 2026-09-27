@@ -84,6 +84,24 @@ DEFAULT_QUERIES: tuple[str, ...] = (
     "acer nitro 5", "acer nitro v 15", "acer predator helios",
     "hp victus 16", "hp omen 16", "msi katana 15", "msi cyborg 15",
     "dell g15", "alienware m16",
+    # Series + GPU: a gaming series spans RTX 3050 ... 4070 machines priced
+    # 15-35k CZK, and the GPU is often only in the text.  Targeted searches
+    # fill each series+GPU price group with enough sellers quickly.
+    "lenovo legion 5 rtx 3060", "lenovo legion 5 rtx 3070",
+    "lenovo legion 5 rtx 4060", "lenovo legion 5 pro rtx 3060",
+    "lenovo legion 5 pro rtx 3070", "lenovo legion pro 5 rtx 4060",
+    "lenovo legion pro 5 rtx 4070", "lenovo loq rtx 4050", "lenovo loq rtx 4060",
+    "asus rog strix g15 rtx 3060", "asus rog strix g15 rtx 3070",
+    "asus rog strix g16 rtx 4060", "asus rog strix g16 rtx 4070",
+    "asus tuf gaming a15 rtx 3050", "asus tuf gaming a15 rtx 3060",
+    "asus tuf gaming a15 rtx 4050", "asus tuf gaming a15 rtx 4060",
+    "asus tuf gaming f15 rtx 3050", "asus tuf gaming f15 rtx 4060",
+    "acer nitro 5 rtx 3050", "acer nitro 5 rtx 3060",
+    "acer nitro v 15 rtx 4050", "acer nitro v 15 rtx 4060",
+    "hp victus 16 rtx 3050", "hp victus 16 rtx 4060",
+    "hp omen 16 rtx 3060", "hp omen 16 rtx 4060",
+    "msi katana 15 rtx 4050", "msi katana 15 rtx 4060",
+    "dell g15 rtx 3050", "dell g15 rtx 3060",
     # Business / premium
     "lenovo thinkpad t14", "lenovo thinkpad t14s", "lenovo thinkpad x1 carbon",
     "lenovo thinkpad p14s", "lenovo thinkpad e14",
@@ -161,8 +179,14 @@ def observation_from_listing(
     title: str,
     price: int | None,
     condition: str | None = None,
+    description: str | None = None,
 ) -> tuple[str, str] | None:
-    """(model_key, group_key) when a listing is a usable price sample."""
+    """(model_key, group_key) when a listing is a usable price sample.
+
+    ``description`` is the short text of a search card.  It may only ADD
+    specs to the title's model (the engine's guarded merge: another model
+    mentioned in the text never changes the family).
+    """
     if price is None or price < MIN_OBSERVATION_PRICE:
         return None
 
@@ -174,11 +198,14 @@ def observation_from_listing(
     if _is_new_item(title, condition):
         return None
 
-    if classify_listing(title, None, condition).decision != "accept":
+    if classify_listing(title, description, condition).decision != "accept":
         return None
 
-    # Title only: descriptions mention other models (trade offers etc.).
-    model_key = normalize_model(title)
+    model_key = (
+        _normalize_item_model({"title": title, "description": description})
+        if description
+        else normalize_model(title)
+    )
 
     if model_key is None or not _model_is_specific(model_key):
         return None
@@ -361,9 +388,11 @@ def collect_bazos(client: Any, query: str) -> set[str]:
         for card in cards:
             seen.add(card.item_id)
             title, sold = split_sold_marker(card.title)
+            snippet = getattr(card, "snippet", None)
             found = observation_from_listing(
                 title=title,
                 price=card.buy_now_price,
+                description=snippet,
             )
             if found is None:
                 continue
@@ -382,6 +411,7 @@ def collect_bazos(client: Any, query: str) -> set[str]:
                     if getattr(card, "seller_id", None)
                     else None
                 ),
+                snippet=snippet,
             )
             groups.add(group_key)
 
@@ -611,6 +641,7 @@ def refresh_model_keys() -> tuple[int, int]:
             title=title,
             price=price,
             condition=row["condition"],
+            description=row.get("snippet"),
         )
 
         if found is None:

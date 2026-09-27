@@ -93,6 +93,18 @@ def _strip_spec_ranges(text: str) -> str:
     return _SPEC_RANGE_RE.sub(" ", text)
 
 
+# "Vymenim za Asus ROG s RTX 4070", "moznost vymeny za iPhone 15 Pro": the
+# model someone wants in exchange must not add specs to this listing.
+_TRADE_OFFER_RE = re.compile(
+    r"(?:vym[eě]n\w*|v[yý]m[eě]n\w*|swap|trade)\b[^.!?\n]{0,160}",
+    re.IGNORECASE,
+)
+
+
+def _strip_trade_offers(text: str) -> str:
+    return _TRADE_OFFER_RE.sub(" ", text)
+
+
 @dataclass(frozen=True, slots=True)
 class LiquidityAssessment:
     """Offline heuristic, not a measured sell-through probability."""
@@ -399,8 +411,8 @@ def _normalize_item_model(item: dict[str, Any]) -> str | None:
     title = str(item.get("title") or "").strip()
     title_key = normalize_model(title)
 
-    description = _strip_spec_ranges(
-        str(item.get("description") or "")
+    description = _strip_trade_offers(
+        _strip_spec_ranges(str(item.get("description") or ""))
     ).strip()
 
     if not description:

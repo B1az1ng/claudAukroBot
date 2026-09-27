@@ -333,6 +333,7 @@ def init_db() -> None:
                 title TEXT NOT NULL,
                 url TEXT,
                 seller TEXT,
+                snippet TEXT,
                 observed_at TIMESTAMP NOT NULL,
                 UNIQUE(platform, item_id, kind)
             );
@@ -400,6 +401,11 @@ def init_db() -> None:
         if "seller" not in observation_columns:
             conn.execute(
                 "ALTER TABLE market_observations ADD COLUMN seller TEXT"
+            )
+
+        if "snippet" not in observation_columns:
+            conn.execute(
+                "ALTER TABLE market_observations ADD COLUMN snippet TEXT"
             )
 
         if "seller_id" not in existing_columns:
@@ -2264,6 +2270,7 @@ def record_market_observation(
     condition: str | None = None,
     url: str | None = None,
     seller: str | None = None,
+    snippet: str | None = None,
 ) -> None:
     _validate_non_empty_string(platform, "platform")
     _validate_non_empty_string(item_id, "item_id")
@@ -2281,9 +2288,9 @@ def record_market_observation(
             """
             INSERT INTO market_observations (
                 platform, item_id, kind, model_key, group_key, price,
-                condition, title, url, seller, observed_at
+                condition, title, url, seller, snippet, observed_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(platform, item_id, kind)
             DO UPDATE SET
                 model_key = excluded.model_key,
@@ -2293,6 +2300,7 @@ def record_market_observation(
                 title = excluded.title,
                 url = excluded.url,
                 seller = COALESCE(excluded.seller, market_observations.seller),
+                snippet = COALESCE(excluded.snippet, market_observations.snippet),
                 observed_at = excluded.observed_at
             """,
             (
@@ -2306,6 +2314,7 @@ def record_market_observation(
                 title[:300],
                 url,
                 seller,
+                snippet[:500] if snippet else None,
                 _utc_now(),
             ),
         )
@@ -2415,7 +2424,8 @@ def get_observations_for_rekey() -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT id, kind, title, price, condition, model_key, group_key
+            SELECT id, kind, title, snippet, price, condition, model_key,
+                   group_key
             FROM market_observations
             """
         ).fetchall()

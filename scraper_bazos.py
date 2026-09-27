@@ -73,6 +73,10 @@ class CategoryListing:
     seller_id: str | None = None
     seller_name: str | None = None
 
+    # Short description shown on the search card ("div.popis"): often the
+    # only place of the GPU/CPU when the title is just "Lenovo Legion 5".
+    snippet: str | None = None
+
 
 @dataclass(slots=True)
 class DetailData:
@@ -552,6 +556,21 @@ def _extract_card_seller(
     return None, None
 
 
+def _extract_card_snippet(
+    container: Tag | None,
+) -> str | None:
+    if container is None:
+        return None
+
+    node = container.select_one(".popis")
+
+    if node is None:
+        return None
+
+    text = _normalize_whitespace(node.get_text(" ", strip=True))
+    return text or None
+
+
 def parse_category_page(
     html: str,
     base_url: str,
@@ -616,6 +635,7 @@ def parse_category_page(
                 ),
                 seller_id=seller_id,
                 seller_name=seller_name,
+                snippet=_extract_card_snippet(container),
             )
         )
 
