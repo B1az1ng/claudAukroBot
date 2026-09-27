@@ -1205,7 +1205,12 @@ class BazosClient:
         last_error: Exception | None = None
         blocked_responses = 0
 
-        if time.monotonic() < self.blocked_until:
+        # The cooldown is shared through the database: the scraper and the
+        # market builder back off together.
+        if (
+            time.monotonic() < self.blocked_until
+            or database.site_cooldown_seconds("bazos") > 0
+        ):
             raise SiteBlockedError(
                 "Bazos cooldown after repeated HTTP 403/429; "
                 f"skipping {url}"
@@ -1289,6 +1294,7 @@ class BazosClient:
             self.blocked_until = (
                 time.monotonic() + BLOCKED_COOLDOWN_SECONDS
             )
+            database.block_site("bazos", BLOCKED_COOLDOWN_SECONDS)
             logger.error(
                 "Bazos keeps answering 403/429; pausing all requests "
                 "for %.0f s. CAPTCHA/access controls are not bypassed.",

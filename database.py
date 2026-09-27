@@ -354,6 +354,12 @@ def init_db() -> None:
                 observations INTEGER DEFAULT 0
             );
 
+            -- 403/429 cooldown of a site, shared by every process.
+            CREATE TABLE IF NOT EXISTS site_cooldowns (
+                site TEXT PRIMARY KEY,
+                blocked_until TIMESTAMP NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pending_auction_results (
                 item_id TEXT PRIMARY KEY,
                 url TEXT NOT NULL,
@@ -2343,6 +2349,76 @@ def get_market_samples(
     return list(samples.values())
 
 
+def get_observations_for_rekey() -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, kind, title, price, condition, model_key, group_key
+            FROM market_observations
+            """
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def apply_observation_rekey(
+    updates: list[tuple[int, str, str]],
+    deletions: list[int],
+) -> None:
+    """updates: (id, model_key, group_key); deletions: ids no longer valid."""
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany(
+            "UPDATE market_observations SET model_key = ?, group_key = ? "
+            "WHERE id = ?",
+            [(model_key, group_key, obs_id) for obs_id, model_key, group_key in updates],
+        )
+        conn.executemany(
+            "DELETE FROM market_observations WHERE id = ?",
+            [(obs_id,) for obs_id in deletions],
+        )
+
+
+def get_keyed_items(*, days: int) -> list[dict[str, Any]]:
+    """Recently seen listings that carry a model key (price samples)."""
+    since = (
+        datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    ).isoformat()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, description, condition, normalized_model
+            FROM scraped_items
+            WHERE normalized_model IS NOT NULL
+              AND last_seen_at >= ?
+            """,
+            (since,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def replace_normalized_models(
+    changes: list[tuple[int, str, str | None]],
+) -> int:
+    """changes: (id, old_key, new_key).  Compare-and-set: a key changed by
+    the scraper/engine in the meantime is left alone."""
+    changed = 0
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+
+        for db_id, old_key, new_key in changes:
+            changed += conn.execute(
+                "UPDATE scraped_items SET normalized_model = ? "
+                "WHERE id = ? AND normalized_model = ?",
+                (new_key, db_id, old_key),
+            ).rowcount
+
+    return changed
+
+
 def get_observed_group_keys(*, days: int) -> list[str]:
     since = (
         datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
@@ -2641,6 +2717,64 @@ def mark_pending_auction(item_id: str, *, resolved: bool) -> None:
             (1 if resolved else 0, item_id),
         )
 
+
+
+def _database_initialised() -> bool:
+    # Never create a database file as a side effect (tests, tools).
+    return Path(config.DATABASE_PATH).is_file()
+
+
+def block_site(site: str, seconds: float) -> None:
+    """Share a 403/429 cooldown with every process (scrapers, watcher,
+    market builder).  Never raises: a cooldown is best effort."""
+    if not _database_initialised():
+        return
+
+    until = (
+        datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    ).isoformat()
+
+    try:
+        with _connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO site_cooldowns (site, blocked_until)
+                VALUES (?, ?)
+                ON CONFLICT(site) DO UPDATE SET
+                    blocked_until = MAX(
+                        site_cooldowns.blocked_until,
+                        excluded.blocked_until
+                    )
+                """,
+                (site, until),
+            )
+    except sqlite3.Error:
+        logger.warning("Could not store %s cooldown", site, exc_info=True)
+
+
+def site_cooldown_seconds(site: str) -> float:
+    """Seconds left of a shared cooldown; 0 when none (or unknown)."""
+    if not _database_initialised():
+        return 0.0
+
+    try:
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT blocked_until FROM site_cooldowns WHERE site = ?",
+                (site,),
+            ).fetchone()
+    except sqlite3.Error:
+        return 0.0
+
+    if row is None:
+        return 0.0
+
+    try:
+        until = datetime.fromisoformat(str(row["blocked_until"]))
+    except ValueError:
+        return 0.0
+
+    return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
 
 
 def cleanup_market_data(*, keep_days: int = 90) -> int:

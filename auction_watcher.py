@@ -286,6 +286,28 @@ def _needs_live_aukro_refresh(
     return age_seconds >= _refresh_age_limit_seconds(threshold)
 
 
+_aukro_client: Any = None
+
+
+def _get_aukro_client() -> Any:
+    """One client for the whole process: its 403/429 cooldown must survive
+    between refreshes (a new client per refresh forgot it)."""
+    global _aukro_client
+
+    if _aukro_client is None:
+        from scraper_aukro import AukroClient
+
+        _aukro_client = AukroClient()
+
+    return _aukro_client
+
+
+def _is_site_blocked(exc: Exception) -> bool:
+    from scraper_aukro import SiteBlockedError
+
+    return isinstance(exc, SiteBlockedError)
+
+
 def _refresh_aukro_auction(
     item: dict[str, Any],
 ) -> dict[str, Any]:
@@ -296,14 +318,13 @@ def _refresh_aukro_auction(
     bypass is used; AukroClient applies the same 403/429 backoff as the
     scraper.
     """
-    from scraper_aukro import AukroClient, parse_detail_page
+    from scraper_aukro import parse_detail_page
 
     url = item.get("url")
     if not isinstance(url, str) or not url.strip():
         raise ValueError("watched Aukro item has no URL")
 
-    with AukroClient() as client:
-        detail_html = client.get_html(url)
+    detail_html = _get_aukro_client().get_html(url)
 
     detail = parse_detail_page(detail_html, url)
 
@@ -705,13 +726,19 @@ def process_watched_auctions() -> int:
             if _needs_live_aukro_refresh(candidate):
                 try:
                     candidate = _refresh_aukro_auction(candidate)
-                except Exception:
+                except Exception as exc:
                     # Do not send a threshold reminder based on a stale bid
                     # when the live refresh failed.  Retry next watcher cycle.
-                    logger.exception(
-                        "Live Aukro refresh failed for db_id=%r",
-                        item.get("id"),
-                    )
+                    if _is_site_blocked(exc):
+                        logger.warning(
+                            "Aukro cooldown; live refresh of db_id=%r skipped",
+                            item.get("id"),
+                        )
+                    else:
+                        logger.exception(
+                            "Live Aukro refresh failed for db_id=%r",
+                            item.get("id"),
+                        )
                     continue
 
                 # A seller edit may have reset the item to `new` so the

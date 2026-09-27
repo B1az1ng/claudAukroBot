@@ -78,6 +78,21 @@ except ModuleNotFoundError:
 import database
 
 
+@pytest.fixture(autouse=True)
+def _isolated_database_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No test may touch a real database, e.g. market_arbitrage.db of a bot
+    running from the same directory (a simulated HTTP 429 would pause it).
+    temp_database replaces this path with an initialised database."""
+    monkeypatch.setattr(
+        database.config,
+        "DATABASE_PATH",
+        str(tmp_path / "not_initialised.db"),
+    )
+
+
 @pytest.fixture
 def temp_database(
     tmp_path: Path,

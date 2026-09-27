@@ -228,7 +228,56 @@ _DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
 
     r"\btelefon\s+neni\s+soucasti\s+prodeje\b",
     r"\bnotebook\s+neni\s+soucasti\s+prodeje\b",
+    r"\b(?:prodam|prodavam)\s+(?:(?:plne\s+)?(?:funkcni|originalni)\s+)?"
+    r"(?:zakladni|matricni)\s+desk\w*",
 )
+
+
+# ---------------------------------------------------------------------------
+# Spare parts named AFTER the model ("iPhone 13 Pro 128GB - zakladni deska")
+# ---------------------------------------------------------------------------
+
+# Never part of a whole-device title.
+_PART_ANYWHERE_RE = re.compile(
+    r"\b(?:zakladni|matricni)\s+desk\w*|\bmotherboard\b|\blogic\s*board\b|"
+    r"\bpalmrest\b|\blcd\s+panel\b|\bdisplej\w*\s+modul\w*|\bflex\s+kabel\w*"
+)
+
+_PART_NOUNS = (
+    r"displej|display|lcd|obrazovka|klavesnice|"
+    r"(?:zadni|spodni|horni)\s+(?:kryt|sklo)|kamera|reproduktor|touchpad|"
+    r"trackpad|panty|pant|chladic|ventilator|konektor"
+)
+
+# "Lenovo Legion 5 RTX 3060 - displej": the part follows a dash, colon or
+# pipe at the very end.  A comma is not enough: "…, novy displej" describes
+# the device.
+_PART_AFTER_SEPARATOR_RE = re.compile(
+    r"\s*[-\u2013\u2014|:]\s*(?:(?:nahradni|kompletni|funkcni)\s+)?"
+    r"(?:baterie|" + _PART_NOUNS + r")\s*$"
+)
+
+# "MacBook Pro 14 M1 Pro 16GB 512GB klavesnice": the part right after the
+# capacity at the very end ("... 512GB SSD" is a spec, "CZ klavesnice" a
+# layout, "165Hz displej" a spec - none of them is matched).
+_PART_AFTER_CAPACITY_RE = re.compile(
+    r"\d\s*(?:gb|tb)\s+(?:" + _PART_NOUNS + r")\s*$"
+)
+
+
+def _fold_keep_punctuation(text: str) -> str:
+    folded = _strip_diacritics(unicodedata.normalize("NFKC", text))
+    return re.sub(r"\s+", " ", folded.casefold()).strip()
+
+
+def _is_spare_part_title(title: str) -> bool:
+    text = _fold_keep_punctuation(title)
+
+    return bool(
+        _PART_ANYWHERE_RE.search(text)
+        or _PART_AFTER_SEPARATOR_RE.search(text)
+        or _PART_AFTER_CAPACITY_RE.search(text)
+    )
 
 
 # "PRODÁNO", "PRODÁNOiPhone 13..." (glued), "rezervováno do 27.9."
@@ -793,6 +842,14 @@ def classify_listing(
                 "an accessory or packaging, not "
                 "the device itself."
             ),
+        )
+
+    if _is_spare_part_title(title):
+        return ClassificationResult(
+            decision="reject",
+            item_type="parts",
+            risk_flags=_deduplicate(risk_flags),
+            reason="The listing sells a spare part, not the whole device.",
         )
 
     # ------------------------------------------------------------------

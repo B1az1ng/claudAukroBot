@@ -44,7 +44,11 @@ import config
 import database
 import scraper_aukro
 import scraper_bazos
-from arbitrage_engine import calculate_selling_cost, price_group_is_specific
+from arbitrage_engine import (
+    _normalize_item_model,
+    calculate_selling_cost,
+    price_group_is_specific,
+)
 from listing_classifier import classify_listing, looks_like_new_item
 from normalizer import normalize_model, price_group_key
 
@@ -65,6 +69,7 @@ DEFAULT_QUERIES: tuple[str, ...] = (
     "iphone 15", "iphone 15 plus", "iphone 15 pro", "iphone 15 pro max",
     "iphone 16", "iphone 16 plus", "iphone 16 pro", "iphone 16 pro max",
     "iphone 16e", "iphone 17", "iphone 17 pro", "iphone 17 pro max",
+    "iphone air",
     "iphone se 2022",
     # MacBook
     "macbook air m1", "macbook air m2", "macbook air m3", "macbook air m4",
@@ -584,11 +589,71 @@ def run_query(
     return updated
 
 
-def recompute_all_auto_prices() -> int:
-    """Re-evaluate every stored automatic price with the current rules/data."""
-    kept = 0
+def refresh_model_keys() -> tuple[int, int]:
+    """Re-derive stored model keys with the CURRENT normalizer/classifier.
 
-    for group_key in database.get_auto_price_groups():
+    A parser fix (MacBook screen size after the chip, iPhone Air, a spare
+    part named after the model...) would otherwise leave old samples in the
+    wrong price group until they age out after MARKET_SAMPLE_DAYS.
+    Returns (changed, removed).
+    """
+    updates: list[tuple[int, str, str]] = []
+    deletions: list[int] = []
+
+    for row in database.get_observations_for_rekey():
+        title, _ = split_sold_marker(str(row["title"]))
+        price = int(row["price"])
+
+        if row["kind"] == "sold":
+            price = max(price, MIN_OBSERVATION_PRICE)
+
+        found = observation_from_listing(
+            title=title,
+            price=price,
+            condition=row["condition"],
+        )
+
+        if found is None:
+            deletions.append(int(row["id"]))
+        elif found != (row["model_key"], row["group_key"]):
+            updates.append((int(row["id"]), *found))
+
+    if updates or deletions:
+        database.apply_observation_rekey(updates, deletions)
+
+    item_changes: list[tuple[int, str, str | None]] = []
+
+    for row in database.get_keyed_items(days=config.MARKET_SAMPLE_DAYS):
+        accepted = classify_listing(
+            str(row["title"]),
+            row["description"],
+            row["condition"],
+        ).decision == "accept"
+        new_key = _normalize_item_model(row) if accepted else None
+
+        if new_key != row["normalized_model"]:
+            item_changes.append((int(row["id"]), row["normalized_model"], new_key))
+
+    changed_items = (
+        database.replace_normalized_models(item_changes) if item_changes else 0
+    )
+
+    return len(updates) + changed_items, len(deletions)
+
+
+def recompute_all_auto_prices() -> int:
+    """Re-evaluate automatic prices with the current rules/data.
+
+    Covers every stored automatic price and every group that has recent
+    observations, so a group created by refresh_model_keys() gets its
+    price without waiting for its search query.
+    """
+    kept = 0
+    groups = set(database.get_auto_price_groups()) | set(
+        database.get_observed_group_keys(days=config.MARKET_SAMPLE_DAYS)
+    )
+
+    for group_key in sorted(groups):
         try:
             if refresh_group_price(group_key) is not None:
                 kept += 1
@@ -644,6 +709,18 @@ def run_forever() -> None:
     )
 
     last_cleanup = 0.0
+
+    try:
+        changed, removed = refresh_model_keys()
+        if changed or removed:
+            logger.info(
+                "Model keys re-derived: %d changed, %d invalid sample(s) removed",
+                changed,
+                removed,
+            )
+    except Exception:
+        logger.exception("Re-deriving model keys failed")
+
     recompute_all_auto_prices()
 
     with scraper_bazos.BazosClient() as bazos_client, scraper_aukro.AukroClient() as aukro_client:

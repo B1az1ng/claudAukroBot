@@ -537,14 +537,28 @@ _IPHONE_STORAGE_VALUES = {
 }
 
 
+def _iphone_storage(text: str) -> str | None:
+    for capacity, _, _ in _capacity_matches(text):
+        if capacity in _IPHONE_STORAGE_VALUES:
+            return capacity
+
+    return None
+
+
 def _normalize_iphone(
     text: str,
 ) -> str | None:
+    # iPhone Air (2025) has no number; sellers also write "iPhone 17 Air".
+    # Without this branch it became "iphone 17" and polluted that price.
+    if re.search(r"\biphone\s*(?:17\s*)?air\b", text):
+        storage = _iphone_storage(text)
+        return "iphone air" + (f" {storage}" if storage else "")
+
     match = re.search(
         r"\biphone\s*"
         r"(se|xr|xs|x|\d{1,2})"
         r"(e|s)?"
-        r"(?:\s*(pro\s*max|promax|pro|plus|mini))?"
+        r"(?:\s*(pro\s*max|promax|pro|plus|mini|max))?"
         r"\b",
         text,
     )
@@ -578,7 +592,7 @@ def _normalize_iphone(
     # Only look for a detached variant word right after the model, so
     # "iPhone 13 + AirPods Pro" does not become "iphone 13 pro".
     nearby_match = re.match(
-        r"\s*(?:\d{2,4}(?:gb|tb)\s+)?(pro\s+max|pro|plus|mini)\b",
+        r"\s*(?:\d{2,4}(?:gb|tb)\s+)?(pro\s+max|pro|plus|mini|max)\b",
         text[match.end():],
     )
     nearby = nearby_match.group(1) if nearby_match else ""
@@ -597,16 +611,14 @@ def _normalize_iphone(
         suffix = "plus"
     elif re.search(r"\bmini\b", nearby):
         suffix = "mini"
+    elif re.search(r"\bmax\b", nearby):
+        # "iPhone XS Max" (Pro Max is matched above).
+        suffix = "max"
 
     if suffix:
         parts.append(suffix)
 
-    storage: str | None = None
-
-    for capacity, _, _ in _capacity_matches(text):
-        if capacity in _IPHONE_STORAGE_VALUES:
-            storage = capacity
-            break
+    storage = _iphone_storage(text)
 
     if storage:
         parts.append(storage)
@@ -622,9 +634,23 @@ def _extract_macbook_screen(
     text: str,
 ) -> str | None:
     match = re.search(
-        r"\bmacbook\s+(?:air|pro|neo)\s+"
+        r"\bmacbook\s+(?:air|pro|neo)\s+(?:20\d\d\s+)?"
         r"(11|12|13(?:\.3)?|14(?:\.2)?|"
         r"15(?:\.3)?|16(?:\.2)?)\b",
+        text,
+    )
+
+    if match:
+        return match.group(1)
+
+    # The size often follows the chip: 'MacBook Air M2 15"', 'MacBook Pro
+    # M1 Pro 16"' (the inch mark is removed by normalization).  Without
+    # this, 13" and 15" machines shared one price group.  "16-core GPU" is
+    # not a size.
+    match = re.search(
+        r"\bmacbook\s+(?:air|pro|neo)\s+m[1-5](?:\s+(?:pro|max|ultra))?\s+"
+        r"(13(?:\.\d)?|14(?:\.\d)?|15(?:\.\d)?|16(?:\.\d)?)\b"
+        r"(?!\s*-?\s*(?:core|jader|jadrov\w*|cpu|gpu))",
         text,
     )
 
