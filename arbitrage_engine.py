@@ -30,6 +30,8 @@ ENGINE_INTERVAL_MAX = 10.0
 
 DEFAULT_LOW_SELLER_REVIEW_THRESHOLD = 3
 
+MIN_PLAUSIBLE_PRICE_RATIO = 0.1
+
 # The project is intentionally scoped to iPhones and laptops.  Broad Bazos
 # search pages can contain promoted adverts from unrelated categories; those
 # must not become Telegram manual-review spam merely because the classifier
@@ -221,12 +223,7 @@ def _get_shipping_price(
 
 
 def _seller_review_threshold() -> int:
-    """
-    config.py created earlier does not yet define this option.
-
-    getattr keeps backward compatibility while allowing it to become
-    configurable later without modifying this module.
-    """
+    """Optional LOW_SELLER_REVIEW_THRESHOLD setting (not in config.py)."""
     value = getattr(
         config,
         "LOW_SELLER_REVIEW_THRESHOLD",
@@ -323,20 +320,19 @@ def _ram_and_storage_present(model_key: str) -> tuple[bool, bool]:
     if model_key.startswith("iphone "):
         return False, bool(capacities)
 
-    ram = False
-    storage = False
+    # Order-independent: "512gb 16gb" and "16gb 512gb" are the same laptop.
+    # 65-127 GB was previously neither RAM nor storage; 96 GB is RAM.
+    values = sorted(
+        int(token[:-2]) * (1024 if token.endswith("tb") else 1)
+        for token in capacities
+    )
+    storage = any(value >= 128 for value in values)
+    small = [value for value in values if value < 128]
+    ram = bool(small)
 
-    for token in capacities:
-        if token.endswith("tb"):
-            storage = True
-            continue
-
-        value = int(token[:-2])
-
-        if value <= 64 and not ram:
-            ram = True
-        elif value >= 128:
-            storage = True
+    # Two small values ("8gb 64gb", "32gb 64gb") are RAM + eMMC storage.
+    if not storage and len(set(small)) >= 2:
+        storage = True
 
     return ram, storage
 
@@ -825,6 +821,12 @@ def calculate_fixed_deal(
         "not_suspiciously_cheap": (
             total_cost
             >= _suspicious_price_ratio() * reference.market_price
+        ),
+        # Hard floor that SUSPICIOUS_PRICE_RATIO=0 cannot disable: a 1 CZK
+        # "price by agreement" placeholder is never a real purchase price.
+        "plausible_price": (
+            buy_now_price
+            >= MIN_PLAUSIBLE_PRICE_RATIO * reference.market_price
         ),
     }
 

@@ -100,3 +100,45 @@ def test_operational_error_retries_are_bounded(
     assert engine.process_pending_items() == 0
     assert parked == [77]
     assert 77 not in engine._db_error_retries
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("lenovo legion 5 16gb 512gb", (True, True)),
+        ("lenovo legion 5 512gb 16gb", (True, True)),
+        ("asus vivobook 8gb 64gb", (True, True)),
+        ("asus vivobook 32gb 64gb", (True, True)),
+        ("dell precision 96gb 2tb", (True, True)),
+        ("lenovo legion 5 16gb", (True, False)),
+        ("lenovo legion 5 1tb", (False, True)),
+    ],
+)
+def test_ram_and_storage_detection(key: str, expected: tuple[bool, bool]) -> None:
+    assert engine._ram_and_storage_present(key) == expected
+
+
+def test_placeholder_price_is_not_a_deal_even_without_ratio_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contracts import ReferencePrice
+
+    monkeypatch.setattr(engine.config, "SUSPICIOUS_PRICE_RATIO", 0.0)
+    monkeypatch.setattr(engine.config, "MIN_EXPECTED_PROFIT", 0)
+    monkeypatch.setattr(engine.config, "MIN_ROI", 0.0)
+    reference = ReferencePrice(
+        model_key="iphone 15 pro 256gb",
+        display_name="iPhone 15 Pro 256GB",
+        market_price=20_000,
+        max_total_cost=17_000,
+    )
+    item = {
+        "id": 1,
+        "platform": "bazos",
+        "buy_now_price": 1,
+        "shipping_price": 0,
+        "platform_fee": 0,
+    }
+    analysis = engine.calculate_fixed_deal(item, reference)
+    assert not analysis.is_interesting
+    assert "plausible_price" in analysis.reason
