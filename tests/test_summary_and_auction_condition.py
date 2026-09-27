@@ -54,7 +54,8 @@ def test_daily_summary_sent_once_per_day(summary_env: FakeBot) -> None:
     assert notifier_bot.maybe_send_daily_summary(summary_env, now=evening_today)
     text = summary_env.sent[-1]
     assert "Сделок отправлено: <b>1</b>" in text
-    assert "Aukro: за сутки ни одного объявления" in text
+    assert "Aukro: за сутки скрапер ничего не видел" in text
+    assert "Bazoš" not in text.split("⚠️")[-1]
 
     assert not notifier_bot.maybe_send_daily_summary(summary_env, now=evening_today)
     assert not notifier_bot.maybe_send_daily_summary(

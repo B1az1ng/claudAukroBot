@@ -35,20 +35,29 @@ _BATTERY_REPLACED_RE = re.compile(
 
 _LIKE_NEW_RE = re.compile(
     r"\b(?:jako\s+nov[ýyáaéeí]|z[aá]nov\w*|top\s+stav|perfektn[ií]\s+stav|"
-    r"bez\s+(?:jak[ée]hokoliv\s+)?(?:po[sš]kr[aá]b[aá]n[ií]|[sš]r[aá]mu|vad)|"
     r"like\s+new)",
     re.IGNORECASE,
 )
 
-_WEAR_RE = re.compile(
-    r"\b(?:po[sš]kr[aá]ban\w*|[sš]kr[aá]banc\w*|od[eě]rk\w*|oprýsk\w*|"
-    r"opot[rř]eben\w*|[sš]r[aá]m\w*|\bd[ůu]lek\w*|prom[aá]čk\w*)",
+_WEAR_WORD = (
+    r"(?:po[sš]kr[aá]b\w*|[sš]kr[aá]b\w*|od[eě]r\w*|opr[yý]sk\w*|"
+    r"opot[rř]eb\w*|[sš]r[aá]m\w*|d[ůu]l(?:ek|k)\w*|prom[aá]čk\w*)"
+)
+
+_WEAR_RE = re.compile(r"\b" + _WEAR_WORD, re.IGNORECASE)
+
+# "bez známek opotřebení", "bez jediného škrábance", "nikdy nebyl
+# poškrábaný", "žádné oděrky ani škrábance": the opposite of wear.
+_NEGATED_WEAR_RE = re.compile(
+    r"\b(?:bez|nikdy\s+(?:nebyl\w*|nem[eě]l\w*)|nebyl\w*|nem[aá]|[zž][aá]dn\w*)\s+"
+    r"(?:\w+\s+){0,2}?" + _WEAR_WORD
+    + r"(?:\s*(?:,|a|ani|[cč]i|nebo)\s+(?:\w+\s+)?" + _WEAR_WORD + r")*",
     re.IGNORECASE,
 )
 
-_NEGATED_WEAR_RE = re.compile(
-    r"\bbez\s+(?:jak[ée]hokoliv\s+)?(?:po[sš]kr[aá]b[aá]n[ií]|[sš]kr[aá]banc\w*|"
-    r"[sš]r[aá]m\w*|od[eě]rek)",
+# A clean device described by negation counts as "like new" too.
+_CLEAN_RE = re.compile(
+    r"\bbez\s+(?:jak[ée]hokoliv\s+|jedin[ée]ho\s+|zn[aá]mek\s+)?" + _WEAR_WORD,
     re.IGNORECASE,
 )
 
@@ -117,7 +126,7 @@ def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
     if _WEAR_RE.search(wear_text):
         factor -= 0.05
         reasons.append("следы износа (−5%)")
-    elif _LIKE_NEW_RE.search(text):
+    elif _LIKE_NEW_RE.search(text) or _CLEAN_RE.search(text):
         factor += 0.03
         reasons.append("как новый (+3%)")
 

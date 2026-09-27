@@ -1111,16 +1111,6 @@ def normalize_model(
     if iphone:
         return iphone
 
-    # Before the MacBook/laptop rules: "iPad Pro M4" is not a MacBook.
-    ipad = _normalize_ipad(text)
-
-    if ipad:
-        return ipad
-
-    airpods = _normalize_airpods(text)
-
-    if airpods:
-        return airpods
 
     macbook = _normalize_macbook(text)
 
@@ -1134,7 +1124,14 @@ def normalize_model(
     if windows_laptop:
         return windows_laptop
 
-    return None
+    # After the laptops: "MacBook Pro M1 + AirPods zdarma" is a MacBook,
+    # and iPad before AirPods ("iPad Air 5 + AirPods Pro" is an iPad).
+    ipad = _normalize_ipad(text)
+
+    if ipad:
+        return ipad
+
+    return _normalize_airpods(text)
 
 # ---------------------------------------------------------------------------
 # Price groups (used by automatic market prices)

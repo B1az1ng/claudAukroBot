@@ -46,6 +46,22 @@ def test_wear_beats_like_new_and_negation_is_respected() -> None:
     assert assess_condition(iphone("Bez poškrábání, jako nový.")).factor == 1.03
 
 
+@pytest.mark.parametrize(
+    ("text", "factor"),
+    [
+        ("Bez známek opotřebení", 1.03),
+        ("Telefon je bez jediného škrábance", 1.03),
+        ("Nikdy nebyl poškrábaný", 1.0),
+        ("Žádné oděrky ani škrábance", 1.0),
+        ("Stav baterie 88 %, bez vad", 1.0),
+        ("Mírně opotřebený", 0.95),
+        ("Drobné oděrky na rámečku", 0.95),
+    ],
+)
+def test_negated_wear_is_not_wear(text: str, factor: float) -> None:
+    assert assess_condition(iphone(text)).factor == factor
+
+
 def test_neutral_text_changes_nothing() -> None:
     assert assess_condition(iphone("Plně funkční.")).is_neutral
 

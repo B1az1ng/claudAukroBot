@@ -378,11 +378,15 @@ def price_group_is_specific(model_key: str) -> bool:
         return any(token.endswith(("gb", "tb")) for token in tokens)
 
     if tokens[0] == "ipad":
-        # Line/generation or chip AND storage: "ipad air 5 64gb".
-        return len(tokens) >= 3 and any(
+        # Generation, chip or year AND storage: "ipad air 5 64gb".  On Pro
+        # and Air "11"/"12.9"/"13" is the screen size, not a generation:
+        # "ipad pro 11" spans 2018 ... M4 models.
+        screens = {"11", "12.9", "13"} if len(tokens) > 1 and tokens[1] in {"pro", "air"} else set()
+        return any(
             re.fullmatch(r"\d+(?:gb|tb)", token) for token in tokens
         ) and any(
-            re.fullmatch(r"(?:\d{1,2}|m[1-5]|20\d\d)", token) for token in tokens[1:]
+            re.fullmatch(r"(?:\d{1,2}|m[1-5]|20\d\d)", token) and token not in screens
+            for token in tokens[1:]
         )
 
     if tokens[0] == "airpods":

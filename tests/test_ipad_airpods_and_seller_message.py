@@ -42,6 +42,9 @@ def test_normalize(title: str, key: str) -> None:
         ("ipad air 5 64gb", True),
         ("ipad pro 11 m4 256gb", True),
         ("ipad air 5", False),  # no storage
+        ("ipad pro 11 256gb", False),  # screen size, not a generation
+        ("ipad pro 11 2021 128gb", True),
+        ("ipad pro 12.9 m2 512gb", True),
         ("ipad 64gb", False),  # no generation
         ("ipad", False),
         ("airpods pro 2", True),
@@ -111,3 +114,8 @@ def test_deal_message_contains_copyable_seller_text() -> None:
         negotiation=(7_200, 8_000),
     )
     assert "✉️" in text and "<code>Dobrý den" in text
+
+
+def test_laptop_with_airpods_gift_stays_a_laptop() -> None:
+    assert normalize_model("MacBook Pro M1 16GB 512GB + AirPods zdarma") == "macbook pro m1 16gb 512gb"
+    assert normalize_model("Lenovo Legion 5 RTX 3060 + AirPods Pro 2") == "lenovo legion 5 rtx 3060"

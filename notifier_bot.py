@@ -2482,6 +2482,7 @@ def build_daily_summary(now: datetime | None = None) -> str:
         )
 
     problems = []
+    last_seen = database.get_last_seen_by_platform()
     for platform in _configured_platforms():
         label = _PLATFORM_LABELS.get(platform, platform)
         cooldown = database.site_cooldown_seconds(platform)
@@ -2489,8 +2490,13 @@ def build_daily_summary(now: datetime | None = None) -> str:
             problems.append(f"{label}: блокировка ещё {math.ceil(cooldown / 60)} мин")
         elif platform in _silent_platforms:
             problems.append(f"{label}: нет новых данных")
-        elif not new.get(platform):
-            problems.append(f"{label}: за сутки ни одного объявления")
+        elif (
+            # A narrow search may have no NEW adverts in a day; only a
+            # scraper that saw nothing at all is a problem.
+            platform not in last_seen
+            or now - last_seen[platform] > timedelta(days=1)
+        ):
+            problems.append(f"{label}: за сутки скрапер ничего не видел")
 
     lines.append(
         "⚠️ " + _escape("; ".join(problems)) if problems else "✅ Скраперы работают"
