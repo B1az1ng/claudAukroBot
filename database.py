@@ -2870,3 +2870,33 @@ def cleanup_market_data(*, keep_days: int = 90) -> int:
         )
 
     return int(removed)
+
+
+def get_last_seen_by_platform() -> dict[str, datetime]:
+    """Newest last_seen_at per platform: when a scraper last stored anything."""
+    if not _database_initialised():
+        return {}
+
+    try:
+        with _connect() as conn:
+            rows = conn.execute(
+                "SELECT platform, MAX(last_seen_at) AS seen "
+                "FROM scraped_items GROUP BY platform"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+
+    result: dict[str, datetime] = {}
+
+    for row in rows:
+        try:
+            seen = datetime.fromisoformat(str(row["seen"]))
+        except ValueError:
+            continue
+
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+
+        result[str(row["platform"]).lower()] = seen
+
+    return result

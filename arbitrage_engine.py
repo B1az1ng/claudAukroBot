@@ -26,8 +26,9 @@ from normalizer import GAMING_SERIES_RE, normalize_model, price_group_key
 logger = logging.getLogger(__name__)
 
 
-ENGINE_INTERVAL_MIN = 5.0
-ENGINE_INTERVAL_MAX = 10.0
+# Local SQLite polling is cheap; a deal waiting here is a deal lost.
+ENGINE_INTERVAL_MIN = 2.0
+ENGINE_INTERVAL_MAX = 4.0
 
 DEFAULT_LOW_SELLER_REVIEW_THRESHOLD = 3
 
@@ -863,6 +864,45 @@ def calculate_fixed_deal(
         reason=reason,
         failed_checks=tuple(failed),
     )
+
+
+def negotiation_prices(
+    item: dict[str, Any],
+    reference: ReferencePrice,
+) -> tuple[int, int] | None:
+    """(suggested offer, highest still-profitable price) for haggling.
+
+    The highest price keeps MIN_EXPECTED_PROFIT, MIN_ROI and max_total_cost
+    with the current shipping and fee.  The offer is ~10 % below the asking
+    price, rounded down to 100 CZK.  None when there is no room.
+    """
+    asking = item.get("buy_now_price")
+
+    if asking is None:
+        return None
+
+    asking = int(asking)
+    extras = _get_shipping_price(item) + _get_platform_fee(item)
+    net_sale = reference.market_price - calculate_selling_cost(
+        reference.market_price
+    )
+
+    max_cost = min(
+        net_sale - int(config.MIN_EXPECTED_PROFIT),
+        math.floor(net_sale / (1 + float(config.MIN_ROI))),
+        reference.max_total_cost,
+    )
+    max_price = min(asking, (max_cost - extras) // 100 * 100)
+
+    if max_price <= 0:
+        return None
+
+    offer = min(max_price, int(asking * 0.9) // 100 * 100)
+
+    if offer <= 0 or offer >= asking:
+        return None
+
+    return offer, max_price
 
 
 def _suspicious_price_ratio() -> float:

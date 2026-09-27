@@ -9,7 +9,7 @@ import random
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -26,14 +26,15 @@ from arbitrage_engine import (
     assess_liquidity,
     auction_is_viable,
     calculate_fixed_deal,
+    negotiation_prices,
 )
 
 
 logger = logging.getLogger(__name__)
 
 
-WORKER_INTERVAL_MIN = 5.0
-WORKER_INTERVAL_MAX = 10.0
+WORKER_INTERVAL_MIN = 2.0
+WORKER_INTERVAL_MAX = 4.0
 
 OUTBOX_BATCH_SIZE = 100
 
@@ -1205,6 +1206,7 @@ def _build_deal_message(
     total_cost: int,
     expected_profit: int,
     roi: float,
+    negotiation: tuple[int, int] | None = None,
 ) -> str:
     platform = (
         str(
@@ -1258,7 +1260,14 @@ def _build_deal_message(
         f"<b>{_money(expected_profit)}</b>\n"
         "ROI: "
         f"<b>{_percentage(roi)}</b>\n\n"
-        "Модель:\n"
+        + (
+            "🤝 Торг: предложить "
+            f"<b>{_money(negotiation[0])}</b>, "
+            f"выгодно до <b>{_money(negotiation[1])}</b>\n\n"
+            if negotiation
+            else ""
+        )
+        + "Модель:\n"
         f"{_escape(item.get('normalized_model'))}\n\n"
         "Ликвидность:\n"
         f"<b>{liquidity_line}</b>\n\n"
@@ -1391,6 +1400,7 @@ def _process_ready_deal(
             analysis.expected_profit
         ),
         roi=analysis.roi,
+        negotiation=negotiation_prices(item, reference),
     )
 
     sent_message = _send_html(
@@ -2142,6 +2152,97 @@ def process_auction_outbox(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# E. Scraper health
+# ---------------------------------------------------------------------------
+
+HEALTH_CHECK_INTERVAL_SECONDS = 300.0
+
+_WORKER_STARTED_AT = datetime.now(timezone.utc)
+_silent_platforms: set[str] = set()
+_last_health_check: float = 0.0
+
+
+def _configured_platforms() -> list[str]:
+    return [
+        platform
+        for platform, urls in (
+            ("aukro", getattr(config, "AUKRO_URLS", None)),
+            ("bazos", getattr(config, "BAZOS_URLS", None)),
+        )
+        if urls
+    ]
+
+
+def check_scraper_health(
+    bot: telebot.TeleBot,
+    *,
+    now: datetime | None = None,
+) -> list[str]:
+    """Warn once when a scraper stops storing listings, and on recovery.
+
+    Returns the messages sent.  A silent scraper usually means a changed
+    page layout or a block - without this the bot goes blind quietly.
+    """
+    minutes = float(getattr(config, "SCRAPER_SILENCE_MINUTES", 0) or 0)
+
+    if minutes <= 0:
+        return []
+
+    now = now or datetime.now(timezone.utc)
+    limit = timedelta(minutes=minutes)
+    last_seen = database.get_last_seen_by_platform()
+    sent: list[str] = []
+
+    for platform in _configured_platforms():
+        seen = last_seen.get(platform, _WORKER_STARTED_AT)
+        # Right after a (re)start old timestamps say nothing yet.
+        silent = now - max(seen, _WORKER_STARTED_AT) > limit
+        label = _PLATFORM_LABELS.get(platform, platform.capitalize())
+
+        if silent and platform not in _silent_platforms:
+            cooldown = database.site_cooldown_seconds(platform)
+            cause = (
+                f"сайт заблокировал запросы (403/429), пауза ещё "
+                f"{math.ceil(cooldown / 60)} мин"
+                if cooldown > 0
+                else "возможно, изменилась вёрстка сайта или нет сети; "
+                "проверьте логи скрапера"
+            )
+            text = (
+                f"⚠️ <b>{_escape(label)}: нет новых данных "
+                f"{int(minutes)}+ мин</b>\n{_escape(cause)}"
+            )
+        elif not silent and platform in _silent_platforms:
+            text = f"✅ <b>{_escape(label)}</b>: данные снова поступают"
+        else:
+            continue
+
+        _send_html(bot, text)
+        sent.append(text)
+
+        if silent:
+            _silent_platforms.add(platform)
+        else:
+            _silent_platforms.discard(platform)
+
+    return sent
+
+
+def _maybe_check_scraper_health(bot: telebot.TeleBot) -> None:
+    global _last_health_check
+
+    if time.monotonic() - _last_health_check < HEALTH_CHECK_INTERVAL_SECONDS:
+        return
+
+    _last_health_check = time.monotonic()
+
+    try:
+        check_scraper_health(bot)
+    except Exception:
+        logger.exception("Scraper health check failed")
+
+
 def run_worker_cycle(
     bot: telebot.TeleBot,
 ) -> None:
@@ -2161,6 +2262,8 @@ def run_worker_cycle(
     process_waiting_manual_prices(
         bot
     )
+
+    _maybe_check_scraper_health(bot)
 
 
 def notification_worker(

@@ -223,13 +223,16 @@ class Settings:
     # The scrapers store a listing first and load its detail page (the
     # description) a moment later.  The engine waits for the description at
     # most this long, so "iCloud lock"/"nefunkční" in the text are not missed.
-    detail_wait_minutes: float = 15.0
+    detail_wait_minutes: float = 3.0
     # Bazos shows no shipping price; buying remotely costs a parcel anyway.
     bazos_shipping_estimate: int = 100
     # Fixed-price offers that miss only the profit/ROI/max-cost thresholds
     # but reach this share of MIN_EXPECTED_PROFIT are written to
     # logs/near_misses.jsonl (see near_miss.py).  0 disables the log.
     near_miss_ratio: float = 0.6
+    # Telegram warning when a platform with configured URLs has stored no
+    # listing for this long (layout change, block).  0 disables it.
+    scraper_silence_minutes: float = 60.0
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -376,6 +379,9 @@ class Settings:
 
         if not 0 <= self.near_miss_ratio < 1:
             raise ConfigError("NEAR_MISS_RATIO must be >= 0 and < 1")
+
+        if self.scraper_silence_minutes < 0:
+            raise ConfigError("SCRAPER_SILENCE_MINUTES cannot be negative")
 
         if self.bazos_shipping_estimate < 0:
             raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
@@ -646,7 +652,7 @@ def load_settings() -> Settings:
         ),
         detail_wait_minutes=parse_float(
             os.getenv("DETAIL_WAIT_MINUTES"),
-            15.0,
+            3.0,
             name="DETAIL_WAIT_MINUTES",
         ),
         bazos_shipping_estimate=parse_int(
@@ -658,6 +664,11 @@ def load_settings() -> Settings:
             os.getenv("NEAR_MISS_RATIO"),
             0.6,
             name="NEAR_MISS_RATIO",
+        ),
+        scraper_silence_minutes=parse_float(
+            os.getenv("SCRAPER_SILENCE_MINUTES"),
+            60.0,
+            name="SCRAPER_SILENCE_MINUTES",
         ),
     )
 
@@ -751,6 +762,7 @@ SUSPICIOUS_PRICE_RATIO = SETTINGS.suspicious_price_ratio
 DETAIL_WAIT_MINUTES = SETTINGS.detail_wait_minutes
 BAZOS_SHIPPING_ESTIMATE = SETTINGS.bazos_shipping_estimate
 NEAR_MISS_RATIO = SETTINGS.near_miss_ratio
+SCRAPER_SILENCE_MINUTES = SETTINGS.scraper_silence_minutes
 
 
 def require_telegram_config() -> None:
