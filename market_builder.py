@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 from bs4 import BeautifulSoup
 
@@ -44,6 +44,7 @@ import config
 import database
 import scraper_aukro
 import scraper_bazos
+import scraper_sbazar
 from arbitrage_engine import (
     _normalize_item_model,
     calculate_selling_cost,
@@ -525,6 +526,36 @@ def collect_bazos(client: Any, query: str) -> set[str]:
     return groups
 
 
+SBAZAR_SEARCH_URL = "https://www.sbazar.cz/hledej/{query}"
+
+
+def collect_sbazar(client: Any, query: str) -> set[str]:
+    """One Sbazar search page (newest first) as asking-price samples."""
+    url = SBAZAR_SEARCH_URL.format(query=quote(query))
+    groups: set[str] = set()
+
+    for listing in scraper_sbazar.parse_search_page(client.get_html(url)):
+        found = observation_from_listing(title=listing.title, price=listing.price)
+        if found is None:
+            continue
+        model_key, group_key = found
+        database.record_market_observation(
+            platform="sbazar",
+            item_id=listing.item_id,
+            kind="ask",
+            model_key=model_key,
+            group_key=group_key,
+            price=int(listing.price),
+            title=listing.title,
+            url=listing.url,
+            # Same identity as scraped Sbazar items ("sbazar:id:<user id>").
+            seller=f"sbazar:id:{listing.seller_id}" if listing.seller_id else None,
+        )
+        groups.add(group_key)
+
+    return groups
+
+
 def collect_aukro(client: Any, query: str) -> set[str]:
     url = AUKRO_SEARCH_URL.format(query=quote_plus(query))
     groups: set[str] = set()
@@ -668,6 +699,7 @@ def run_query(
     *,
     bazos_client: Any,
     aukro_client: Any,
+    sbazar_client: Any = None,
 ) -> int:
     """Collect one query on both sites and refresh touched prices.
 
@@ -679,10 +711,14 @@ def run_query(
     status = "ok"
     blocked: list[str] = []
 
-    for name, collect, client in (
+    sites = [
         ("bazos", collect_bazos, bazos_client),
         ("aukro", collect_aukro, aukro_client),
-    ):
+    ]
+    if sbazar_client is not None:
+        sites.append(("sbazar", collect_sbazar, sbazar_client))
+
+    for name, collect, client in sites:
         try:
             groups |= collect(client, query)
         except _BLOCKED_ERRORS:
@@ -855,7 +891,9 @@ def run_forever() -> None:
     except Exception:
         logger.exception("Re-deriving model keys failed")
 
-    with scraper_bazos.BazosClient() as bazos_client, scraper_aukro.AukroClient() as aukro_client:
+    with scraper_bazos.BazosClient() as bazos_client, \
+            scraper_aukro.AukroClient() as aukro_client, \
+            scraper_sbazar.SbazarClient() as sbazar_client:
         while True:
             due: list[str] = []
 
@@ -897,6 +935,11 @@ def run_forever() -> None:
                         due[0],
                         bazos_client=bazos_client,
                         aukro_client=aukro_client,
+                        sbazar_client=(
+                            sbazar_client
+                            if getattr(config, "MARKET_SBAZAR_ENABLED", True)
+                            else None
+                        ),
                     )
                 resolve_finished_auctions(aukro_client)
             except (CollectionBlocked, *_BLOCKED_ERRORS) as exc:

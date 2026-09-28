@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import requests
 import telebot
 from telebot import types
 
@@ -40,6 +41,8 @@ WORKER_INTERVAL_MIN = 2.0
 WORKER_INTERVAL_MAX = 4.0
 
 OUTBOX_BATCH_SIZE = 100
+
+COMMAND_RETRY_DELAY = 2.0
 
 DEAL_NOTIFICATION_KIND = "deal"
 REVIEW_NOTIFICATION_KIND = "manual_review"
@@ -466,7 +469,7 @@ def _similar_listings_text(
 
     if stats.get("count"):
         lines.append(
-            f"Похожие объявления Aukro+Bazoš ({days} дн., "
+            f"Похожие объявления ({days} дн., "
             f"{stats['count']} шт.):\n"
             f"мин <b>{_money(stats['min'])}</b> · "
             f"медиана <b>{_money(stats['median'])}</b> · "
@@ -611,7 +614,7 @@ HELP_TEXT = (
     "авто), похожие объявления, кнопки поиска.\n\n"
     "<code>/price iPhone 15 Pro 256GB 17000 13500</code> — задать свою "
     "цену: рынок и макс. итоговая закупка (перекрывает авто-цену).\n\n"
-    "<code>/stats</code> — сколько цен в базе.\n\n"
+    "<code>/stats</code> (или /status) — сколько цен в базе.\n\n"
     "<code>/sold 17500</code> — Reply на сообщение о сделке: вы продали "
     "эту вещь за 17 500 Kč. Или <code>/sold iPhone 13 128GB 9800</code>. "
     "Реальные продажи уточняют авто-цены.\n\n"
@@ -897,7 +900,7 @@ def _handle_command(
         _handle_price_command(bot, argument)
         return
 
-    if command in {"/stats", "/statistika"}:
+    if command in {"/stats", "/status", "/statistika"}:
         _handle_stats_command(bot)
         return
 
@@ -935,11 +938,15 @@ def handle_incoming_message(
 
         if text.startswith("/"):
             replied_to = getattr(message, "reply_to_message", None)
-            _handle_command(
-                bot,
-                text,
-                getattr(replied_to, "message_id", None),
-            )
+            reply_id = getattr(replied_to, "message_id", None)
+            try:
+                _handle_command(bot, text, reply_id)
+            except requests.exceptions.ConnectionError:
+                # A dropped connection to Telegram ("WinError 10054") would
+                # otherwise lose the answer; commands are safe to repeat.
+                logger.warning("Telegram connection dropped; retrying %s", text.split()[0])
+                time.sleep(COMMAND_RETRY_DELAY)
+                _handle_command(bot, text, reply_id)
             return
 
         replied = getattr(

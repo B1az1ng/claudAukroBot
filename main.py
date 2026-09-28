@@ -99,6 +99,11 @@ def configure_logging() -> None:
         force=True,
     )
 
+    config.add_file_logging(
+        "main",
+        "%(asctime)s %(levelname)s [%(service)s] %(message)s",
+    )
+
     for handler in logging.getLogger().handlers:
         handler.addFilter(
             ProcessNameFilter()

@@ -56,7 +56,8 @@ def _settings(monkeypatch: pytest.MonkeyPatch) -> None:
         ("lenovo legion 5 ryzen 7 5800h", None),  # gaming without GPU
         ("lenovo legion 5 rtx 3060 16gb", "lenovo legion 5 rtx 3060"),
         ("iphone 13 128gb", None),
-        ("macbook air 13 m1 8gb 256gb", None),
+        ("macbook air 13 m1 8gb 256gb", "macbook air 13 m1"),
+        ("macbook pro 16 2019 i9 16gb 1tb", "macbook pro 16 2019 i9"),
     ],
 )
 def test_model_group_key(key: str, model: str | None) -> None:

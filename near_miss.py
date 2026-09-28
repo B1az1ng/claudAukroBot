@@ -186,7 +186,9 @@ def format_report(entries: list[dict[str, Any]]) -> str:
     lines += [
         "",
         "Note: market prices are the bot's estimates; check a few listings",
-        "before lowering the thresholds.",
+        "before lowering the thresholds.  The table uses the general",
+        "thresholds; Aukro (AUKRO_PROFIT_FACTOR) and laptops (LAPTOP_*)",
+        "have their own, lower ones.",
     ]
     return "\n".join(lines)
 

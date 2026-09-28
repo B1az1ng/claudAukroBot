@@ -1207,7 +1207,8 @@ def _laptop_head(tokens: list[str]) -> list[str]:
 
 def model_group_key(model_key: str) -> str | None:
     """Coarser price group of a Windows laptop: the MODEL without the exact
-    CPU/RAM/SSD ("dell latitude 5400" for every i5-8265U/i5-8365U/16GB...).
+    CPU/RAM/SSD ("dell latitude 5400" for every i5-8265U/i5-8365U/16GB...),
+    or a MacBook without RAM/SSD ("macbook air 13 m1").
 
     Exact configurations rarely repeat, so the fine price group seldom
     reaches enough sellers; the model level is the fallback.  Requires a
@@ -1220,8 +1221,15 @@ def model_group_key(model_key: str) -> str | None:
 
     tokens = model_key.split()
 
-    if not tokens or tokens[0] in {"iphone", "ipad", "airpods", "macbook"}:
+    if not tokens or tokens[0] in {"iphone", "ipad", "airpods"}:
         return None
+
+    if tokens[0] == "macbook":
+        # "macbook air 13 m1" for every RAM/SSD; needs the chip or the year.
+        model = [token for token in tokens if not _CAPACITY_TOKEN_RE.fullmatch(token)]
+        if not any(re.fullmatch(r"m[1-5]|20\d\d", token) for token in model):
+            return None
+        return " ".join(model)
 
     head = _laptop_head(tokens)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -245,6 +246,10 @@ class Settings:
     laptop_min_expected_profit: int | None = 1_500
     laptop_min_roi: float | None = None
     laptop_min_listing_price: int | None = 3_000
+    # The market builder also searches Sbazar for price samples.
+    market_sbazar_enabled: bool = True
+    # Each service also writes logs/<service>.log (rotated, 5 MB x 3).
+    log_to_file: bool = True
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -743,6 +748,10 @@ def load_settings() -> Settings:
         laptop_min_listing_price=_parse_optional_threshold(
             "LAPTOP_MIN_LISTING_PRICE", 3_000, int
         ),
+        market_sbazar_enabled=parse_bool(
+            os.getenv("MARKET_SBAZAR_ENABLED"), True
+        ),
+        log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True),
     )
 
     settings.validate()
@@ -842,20 +851,52 @@ AUKRO_PROFIT_FACTOR = SETTINGS.aukro_profit_factor
 LAPTOP_MIN_EXPECTED_PROFIT = SETTINGS.laptop_min_expected_profit
 LAPTOP_MIN_ROI = SETTINGS.laptop_min_roi
 LAPTOP_MIN_LISTING_PRICE = SETTINGS.laptop_min_listing_price
+MARKET_SBAZAR_ENABLED = SETTINGS.market_sbazar_enabled
+LOG_TO_FILE = SETTINGS.log_to_file
 
 
 def require_telegram_config() -> None:
     SETTINGS.require_telegram()
 
 
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+
+
+def add_file_logging(name: str, fmt: str) -> None:
+    """Also write the log to logs/<name>.log, rotated at 5 MB (3 old files).
+
+    One file per process: several processes rotating one shared file fail
+    on Windows (the file is locked while another process writes to it).
+    """
+    if not LOG_TO_FILE:
+        return
+
+    from logging.handlers import RotatingFileHandler
+
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            LOG_DIR / f"{name}.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+            delay=True,
+        )
+    except OSError:
+        logging.getLogger(__name__).warning("Cannot write logs to %s", LOG_DIR)
+        return
+
+    handler.setFormatter(logging.Formatter(fmt))
+    logging.getLogger().addHandler(handler)
+
+
 def configure_logging() -> None:
+    fmt = "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
     logging.basicConfig(
         level=getattr(logging, LOG_LEVEL),
-        format=(
-            "%(asctime)s - %(levelname)s - "
-            "%(name)s - %(message)s"
-        ),
+        format=fmt,
     )
+    add_file_logging(Path(sys.argv[0]).stem or "bot", fmt)
 
 
 def get_database_path() -> Path:

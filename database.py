@@ -3124,7 +3124,7 @@ def get_unpriced_laptop_models(since: datetime, limit: int = 5) -> list[dict[str
     for row in rows:
         key = str(row["normalized_model"])
 
-        if key.split()[0] in {"iphone", "ipad", "airpods", "macbook"}:
+        if key.split()[0] in {"iphone", "ipad", "airpods"}:
             continue
 
         if key not in priced:
