@@ -240,6 +240,11 @@ class Settings:
     # Aukro deals need only this share of MIN_EXPECTED_PROFIT / MIN_ROI:
     # buyer protection and a Buy button make them safer than Bazos/Sbazar.
     aukro_profit_factor: float = 0.75
+    # Laptops: cheaper goods (median ~7 500 CZK) with their own thresholds.
+    # None = use MIN_EXPECTED_PROFIT / MIN_ROI / MIN_LISTING_PRICE.
+    laptop_min_expected_profit: int | None = 1_500
+    laptop_min_roi: float | None = None
+    laptop_min_listing_price: int | None = 3_000
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -396,6 +401,14 @@ class Settings:
         if not 0.3 <= self.aukro_profit_factor <= 1.5:
             raise ConfigError("AUKRO_PROFIT_FACTOR must be between 0.3 and 1.5")
 
+        for name, value in (
+            ("LAPTOP_MIN_EXPECTED_PROFIT", self.laptop_min_expected_profit),
+            ("LAPTOP_MIN_ROI", self.laptop_min_roi),
+            ("LAPTOP_MIN_LISTING_PRICE", self.laptop_min_listing_price),
+        ):
+            if value is not None and value < 0:
+                raise ConfigError(f"{name} cannot be negative")
+
         if self.bazos_shipping_estimate < 0:
             raise ConfigError("BAZOS_SHIPPING_ESTIMATE cannot be negative")
 
@@ -473,6 +486,28 @@ def parse_bool(
         return False
 
     raise ConfigError(f"{name} must be true/false, got {value!r}")
+
+
+def _parse_optional_threshold(
+    name: str,
+    default: int | float | None,
+    kind: type,
+) -> int | float | None:
+    """Unset -> default; "" or "none" -> None (use the general threshold)."""
+    raw = os.getenv(name)
+
+    if raw is None:
+        return default
+
+    raw = raw.strip()
+
+    if not raw or raw.lower() in {"none", "off", "-"}:
+        return None
+
+    try:
+        return kind(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
 
 
 def load_settings() -> Settings:
@@ -701,6 +736,13 @@ def load_settings() -> Settings:
             0.75,
             name="AUKRO_PROFIT_FACTOR",
         ),
+        laptop_min_expected_profit=_parse_optional_threshold(
+            "LAPTOP_MIN_EXPECTED_PROFIT", 1_500, int
+        ),
+        laptop_min_roi=_parse_optional_threshold("LAPTOP_MIN_ROI", None, float),
+        laptop_min_listing_price=_parse_optional_threshold(
+            "LAPTOP_MIN_LISTING_PRICE", 3_000, int
+        ),
     )
 
     settings.validate()
@@ -797,6 +839,9 @@ SCRAPER_SILENCE_MINUTES = SETTINGS.scraper_silence_minutes
 DAILY_SUMMARY_HOUR = SETTINGS.daily_summary_hour
 SBAZAR_URLS = SETTINGS.sbazar_urls
 AUKRO_PROFIT_FACTOR = SETTINGS.aukro_profit_factor
+LAPTOP_MIN_EXPECTED_PROFIT = SETTINGS.laptop_min_expected_profit
+LAPTOP_MIN_ROI = SETTINGS.laptop_min_roi
+LAPTOP_MIN_LISTING_PRICE = SETTINGS.laptop_min_listing_price
 
 
 def require_telegram_config() -> None:

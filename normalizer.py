@@ -1190,6 +1190,55 @@ def _looks_like_model_code(token: str) -> bool:
     )
 
 
+def _laptop_head(tokens: list[str]) -> list[str]:
+    """brand + product line (+ model number) = tokens before the first
+    spec/model-code token: "dell latitude 5420", "hp elitebook 840 g3"."""
+    head: list[str] = []
+    for token in tokens:
+        if (
+            _CAPACITY_TOKEN_RE.fullmatch(token)
+            or _SPEC_TOKEN_RE.fullmatch(token)
+            or _looks_like_model_code(token)
+        ):
+            break
+        head.append(token)
+    return head
+
+
+def model_group_key(model_key: str) -> str | None:
+    """Coarser price group of a Windows laptop: the MODEL without the exact
+    CPU/RAM/SSD ("dell latitude 5400" for every i5-8265U/i5-8365U/16GB...).
+
+    Exact configurations rarely repeat, so the fine price group seldom
+    reaches enough sellers; the model level is the fallback.  Requires a
+    model number after brand + line ("dell latitude" alone spans a decade).
+    Gaming series are priced by GPU, so they need one here too.  None for
+    Apple products and too vague keys.
+    """
+    if not isinstance(model_key, str):
+        raise TypeError("model_key must be a string")
+
+    tokens = model_key.split()
+
+    if not tokens or tokens[0] in {"iphone", "ipad", "airpods", "macbook"}:
+        return None
+
+    head = _laptop_head(tokens)
+
+    if len(head) < 3 or not any(
+        any(char.isdigit() for char in token) for token in head[2:]
+    ):
+        return None
+
+    if GAMING_SERIES_RE.search(model_key):
+        gpu = _GPU_IN_KEY_RE.search(model_key)
+        if gpu is None:
+            return None
+        return " ".join(head + [gpu.group(0)])
+
+    return " ".join(head)
+
+
 def _laptop_group_key(model_key: str) -> str:
     """Windows laptop price group.
 
@@ -1201,17 +1250,7 @@ def _laptop_group_key(model_key: str) -> str:
     gpu = _GPU_IN_KEY_RE.search(model_key)
     cpu = _CPU_IN_KEY_RE.search(model_key)
     tokens = model_key.split()
-
-    # brand + product line = tokens before the first spec/model-code token
-    head: list[str] = []
-    for token in tokens:
-        if (
-            _CAPACITY_TOKEN_RE.fullmatch(token)
-            or _SPEC_TOKEN_RE.fullmatch(token)
-            or _looks_like_model_code(token)
-        ):
-            break
-        head.append(token)
+    head = _laptop_head(tokens)
 
     rest = tokens[len(head):]
     model_code = (

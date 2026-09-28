@@ -20,7 +20,7 @@ import config
 import database
 import price_lookup
 from condition import assess_condition
-from normalizer import normalize_model, price_group_key
+from normalizer import model_group_key, normalize_model, price_group_key
 from arbitrage_engine import (
     CLASSIFIED_PLATFORMS,
     _get_shipping_price,
@@ -640,6 +640,15 @@ def _reference_source_text(model_key: str) -> str:
     sold = stats.get("sold_samples") or 0
     parts = [f"Источник цены: <b>авто</b> ({_escape(info['model_key'])})"]
 
+    if (
+        model_group_key(model_key) == info["model_key"]
+        and price_group_key(model_key) != info["model_key"]
+    ):
+        parts.append(
+            "⚠️ Цена по модели в целом (разные процессоры/поколения) — "
+            "сверьте конфигурацию"
+        )
+
     if samples:
         parts.append(
             f"{samples} объявл."
@@ -695,7 +704,12 @@ def _handle_price_command(bot: telebot.TeleBot, argument: str) -> None:
         "✅ <b>Цена сохранена</b>\n"
         f"{_escape(model_key)}\n"
         f"Рынок <b>{_money(market_price)}</b>, "
-        f"макс. закупка <b>{_money(max_total_cost)}</b>",
+        f"макс. закупка <b>{_money(max_total_cost)}</b>"
+        + (
+            "\nДействует для всех процессоров/RAM/SSD этой модели."
+            if model_group_key(model_key) == model_key
+            else ""
+        ),
     )
 
 
@@ -2482,6 +2496,8 @@ def build_daily_summary(now: datetime | None = None) -> str:
             f"({_escape(best.get('model_key'))})"
         )
 
+    lines.extend(_unpriced_laptops_lines(now))
+
     sales = stats["sales"]
     if sales:
         lines.append(
@@ -2509,6 +2525,31 @@ def build_daily_summary(now: datetime | None = None) -> str:
         "⚠️ " + _escape("; ".join(problems)) if problems else "✅ Скраперы работают"
     )
     return "\n".join(lines)
+
+
+def _unpriced_laptops_lines(now: datetime) -> list[str]:
+    """Popular laptop models the bot saw but could not price: one /price
+    each makes every configuration of the model analysable."""
+    try:
+        models = database.get_unpriced_laptop_models(now - timedelta(days=1), limit=5)
+    except Exception:
+        logger.exception("Unpriced laptop models query failed")
+        return []
+
+    if not models:
+        return []
+
+    lines = ["💻 <b>Ноутбуки без цены</b> — бот их пропускает:"]
+    for entry in models:
+        lines.append(
+            f"• {_escape(entry['model'])}: {entry['listings']} объявл., "
+            f"медиана {_money(entry['median_price'])}"
+        )
+    lines.append(
+        "Задать цену: <code>/price " + _escape(models[0]["model"])
+        + " &lt;цена продажи&gt; &lt;макс. закупка&gt;</code>"
+    )
+    return lines
 
 
 def maybe_send_daily_summary(

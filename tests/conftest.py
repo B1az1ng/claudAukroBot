@@ -174,3 +174,17 @@ def _same_thresholds_on_every_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     import config
 
     monkeypatch.setattr(config, "AUKRO_PROFIT_FACTOR", 1.0, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _general_thresholds_for_laptops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests assume one set of thresholds for every product; the laptop
+    thresholds (LAPTOP_*) have dedicated tests and must not come from .env."""
+    import config
+
+    for name in (
+        "LAPTOP_MIN_EXPECTED_PROFIT",
+        "LAPTOP_MIN_ROI",
+        "LAPTOP_MIN_LISTING_PRICE",
+    ):
+        monkeypatch.setattr(config, name, None, raising=False)

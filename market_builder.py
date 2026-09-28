@@ -47,10 +47,11 @@ import scraper_bazos
 from arbitrage_engine import (
     _normalize_item_model,
     calculate_selling_cost,
+    platform_thresholds,
     price_group_is_specific,
 )
 from listing_classifier import classify_listing, looks_like_new_item
-from normalizer import normalize_model, price_group_key
+from normalizer import model_group_key, normalize_model, price_group_key
 
 
 logger = logging.getLogger(__name__)
@@ -213,7 +214,11 @@ def observation_from_listing(
         else normalize_model(title)
     )
 
-    if model_key is None or not _model_is_specific(model_key):
+    # A laptop listing without CPU/GPU ("Dell Latitude 5420, 16GB") is too
+    # vague for the fine price group but still a sample of the MODEL.
+    if model_key is None or not (
+        _model_is_specific(model_key) or model_group_key(model_key)
+    ):
         return None
 
     return model_key, price_group_key(model_key)
@@ -253,11 +258,16 @@ def _round_down(value: float, step: int = 100) -> int:
     return int(value // step * step)
 
 
-def compute_max_total_cost(market_price: int) -> int:
-    """Highest total purchase cost that still passes the engine thresholds."""
+def compute_max_total_cost(market_price: int, group_key: str | None = None) -> int:
+    """Highest total purchase cost that still passes the engine thresholds.
+
+    Laptops use the laptop thresholds: with the general 3 000 CZK a 2 500
+    CZK laptop model had a negative limit and got no price at all.
+    """
+    min_profit, min_roi = platform_thresholds({"platform": ""}, group_key)
     net = market_price - calculate_selling_cost(market_price)
-    by_profit = net - config.MIN_EXPECTED_PROFIT
-    by_roi = net / (1.0 + config.MIN_ROI)
+    by_profit = net - min_profit
+    by_roi = net / (1.0 + min_roi)
     return _round_down(min(by_profit, by_roi))
 
 
@@ -292,10 +302,23 @@ def _one_price_per_seller(
     ]
 
 
-def estimate_price(samples: Iterable[dict[str, Any]]) -> dict[str, int] | None:
+# Model-level laptop prices pool different CPUs/RAM: a lower percentile of
+# asking prices, and no price at all when the spread shows the "model" is
+# really several generations ("asus zenbook 14" 2018 ... 2024).
+MODEL_LEVEL_PERCENTILE_DROP = 10
+MODEL_LEVEL_MAX_SPREAD = 1.6
+
+
+def estimate_price(
+    samples: Iterable[dict[str, Any]],
+    *,
+    model_level: bool = False,
+    group_key: str | None = None,
+) -> dict[str, int] | None:
     """Market price estimate from price samples, or None if too few.
 
     MARKET_MIN_SAMPLES counts distinct sellers (see _one_price_per_seller).
+    model_level: a laptop MODEL price (see MODEL_LEVEL_* above).
     """
     samples = list(samples)
     asks = _one_price_per_seller(samples, "ask")
@@ -308,13 +331,21 @@ def estimate_price(samples: Iterable[dict[str, Any]]) -> dict[str, int] | None:
     if len(clean_all) < config.MARKET_MIN_SAMPLES:
         return None
 
+    percentile = config.MARKET_PRICE_PERCENTILE
+
+    if model_level:
+        p25, p75 = _percentile(clean_all, 25), _percentile(clean_all, 75)
+        if p25 <= 0 or p75 > MODEL_LEVEL_MAX_SPREAD * p25:
+            return None
+        percentile = max(20, percentile - MODEL_LEVEL_PERCENTILE_DROP)
+
     if len(clean_sold) >= 3:
         market = int(statistics.median(clean_sold))
     else:
-        market = _percentile(clean_asks or clean_all, config.MARKET_PRICE_PERCENTILE)
+        market = _percentile(clean_asks or clean_all, percentile)
 
     market = _round_down(market)
-    max_total_cost = compute_max_total_cost(market)
+    max_total_cost = compute_max_total_cost(market, group_key)
 
     if market <= 0 or not 0 < max_total_cost < market:
         return None
@@ -331,6 +362,9 @@ def estimate_price(samples: Iterable[dict[str, Any]]) -> dict[str, int] | None:
 
 
 def refresh_group_price(group_key: str) -> dict[str, int] | None:
+    if not price_group_is_specific(group_key) and model_group_key(group_key) == group_key:
+        return refresh_model_price(group_key)
+
     if not price_group_is_specific(group_key):
         # E.g. a gaming series known only by its CPU: RTX 3050 ... 3080
         # machines in one group give a price that fits none of them.
@@ -342,7 +376,7 @@ def refresh_group_price(group_key: str) -> dict[str, int] | None:
         group_key,
         days=config.MARKET_SAMPLE_DAYS,
     )
-    estimate = estimate_price(samples)
+    estimate = estimate_price(samples, group_key=group_key)
 
     if estimate is None:
         # Not enough distinct sellers any more (old listings expired, or a
@@ -359,6 +393,64 @@ def refresh_group_price(group_key: str) -> dict[str, int] | None:
         **estimate,
     )
     return estimate
+
+
+def refresh_model_price(model_key: str) -> dict[str, int] | None:
+    """Automatic price of a laptop MODEL (every CPU/RAM/SSD of it).
+
+    Used by the engine only when the listing's fine price group has no
+    price (database._find_reference_row).
+    """
+    samples = database.get_market_samples(
+        model_key,
+        days=config.MARKET_SAMPLE_DAYS,
+        model_level=True,
+    )
+    estimate = estimate_price(samples, model_level=True, group_key=model_key)
+
+    if estimate is None:
+        if database.delete_auto_price(model_key):
+            logger.info("Automatic model price for %s removed", model_key)
+        return None
+
+    database.upsert_auto_price(
+        group_key=model_key,
+        display_name=f"{model_key} (авто, по модели)",
+        reanalyse_hours=config.STALE_LISTING_HOURS,
+        **estimate,
+    )
+    return estimate
+
+
+def model_keys_to_refresh(keys: Iterable[str]) -> set[str]:
+    """Laptop MODEL groups of the given model/group keys that differ from
+    their fine price group (otherwise the fine price already covers it)."""
+    models: set[str] = set()
+
+    for key in keys:
+        model = model_group_key(key)
+        if model and model != price_group_key(key):
+            models.add(model)
+
+    return models
+
+
+def refresh_model_prices() -> int:
+    """Re-evaluate every laptop MODEL price from recent data (DB only)."""
+    kept = 0
+
+    for model_key in sorted(
+        model_keys_to_refresh(
+            database.get_recent_model_keys(days=config.MARKET_SAMPLE_DAYS)
+        )
+    ):
+        try:
+            if refresh_model_price(model_key) is not None:
+                kept += 1
+        except Exception:
+            logger.exception("Model price estimate failed for %s", model_key)
+
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -603,7 +695,7 @@ def run_query(
         _sleep()
 
     updated = 0
-    for group_key in sorted(groups):
+    for group_key in sorted(groups | model_keys_to_refresh(groups)):
         try:
             if refresh_group_price(group_key) is not None:
                 updated += 1
@@ -697,7 +789,7 @@ def recompute_all_auto_prices() -> int:
         except Exception:
             logger.exception("Re-evaluation failed for %s", group_key)
 
-    return kept
+    return kept + refresh_model_prices()
 
 
 def run_pass(bazos_client: Any, aukro_client: Any, *, only_due: bool = True) -> int:
@@ -748,6 +840,9 @@ def run_forever() -> None:
     # None = run the daily maintenance right away.  (Comparing with 0.0 did
     # not work: time.monotonic() counts from boot and may be < 24 h.)
     last_daily: float | None = None
+    # Laptop MODEL prices also use the listings the scrapers keep storing,
+    # so they are re-evaluated hourly (database only, no requests).
+    last_models: float | None = None
 
     try:
         changed, removed = refresh_model_keys()
@@ -782,6 +877,15 @@ def run_forever() -> None:
                     logger.exception("Daily price re-evaluation failed")
 
                 last_daily = time.monotonic()
+                last_models = last_daily
+
+            if last_models is None or time.monotonic() - last_models > 3600:
+                try:
+                    kept = refresh_model_prices()
+                    logger.info("Laptop model prices re-evaluated: %d priced", kept)
+                except Exception:
+                    logger.exception("Laptop model price refresh failed")
+                last_models = time.monotonic()
 
             try:
                 due = database.get_due_market_queries(

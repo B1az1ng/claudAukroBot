@@ -1302,14 +1302,18 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
       1. exact key, your price (manual/seed);
       2. price group of the key, your price  (e.g. /price for
          "lenovo legion 5 rtx 3060" covers every RAM/SSD configuration);
-      3. exact key, automatic price;
-      4. price group of the key, automatic price.
+      3. laptop MODEL of the key, your price ("/price Dell Latitude 5400"
+         covers every CPU/RAM/SSD of that model);
+      4-6. the same three levels, automatic price.
     """
-    from normalizer import price_group_key
+    from normalizer import model_group_key, price_group_key
 
     use_auto = _auto_prices_enabled()
-    group = price_group_key(key)
-    keys = [key] if group == key else [key, group]
+    keys = list(dict.fromkeys(
+        candidate
+        for candidate in (key, price_group_key(key), model_group_key(key))
+        if candidate
+    ))
 
     with _connect() as conn:
         rows = {
@@ -2351,21 +2355,32 @@ def _key_matches(model_key: str, price_key: str) -> bool:
     """Does a price stored under price_key apply to model_key?"""
     from normalizer import price_group_key
 
-    return model_key == price_key or price_group_key(model_key) == price_key
+    from normalizer import model_group_key
+
+    return (
+        model_key == price_key
+        or price_group_key(model_key) == price_key
+        or model_group_key(model_key) == price_key
+    )
 
 
 def get_market_samples(
     group_key: str,
     *,
     days: int,
+    model_level: bool = False,
 ) -> list[dict[str, Any]]:
     """Comparable prices for a price group from the last ``days`` days.
 
     Sources: market_builder observations + fixed prices of listings the
     regular scrapers analysed.  One listing counts once per kind.
+    model_level=True: group_key is a laptop MODEL (normalizer.
+    model_group_key) and every configuration of it counts.
     """
     from listing_classifier import looks_like_new_item
-    from normalizer import price_group_key
+    from normalizer import model_group_key, price_group_key
+
+    key_of = model_group_key if model_level else price_group_key
 
     _validate_non_empty_string(group_key, "group_key")
     since = (
@@ -2375,16 +2390,33 @@ def get_market_samples(
     samples: dict[tuple[str, str, str], dict[str, Any]] = {}
 
     with _connect() as conn:
-        for row in conn.execute(
-            """
-            SELECT platform, item_id, kind, price, seller
-            FROM market_observations
-            WHERE group_key = ?
-              AND observed_at >= ?
-            """,
-            (group_key, since),
-        ):
-            samples[(row["platform"], row["item_id"], row["kind"])] = dict(row)
+        if model_level:
+            observation_rows = conn.execute(
+                """
+                SELECT platform, item_id, kind, price, seller, model_key
+                FROM market_observations
+                WHERE group_key LIKE ?
+                  AND observed_at >= ?
+                """,
+                (_group_like_prefix(group_key), since),
+            ).fetchall()
+        else:
+            observation_rows = conn.execute(
+                """
+                SELECT platform, item_id, kind, price, seller, model_key
+                FROM market_observations
+                WHERE group_key = ?
+                  AND observed_at >= ?
+                """,
+                (group_key, since),
+            ).fetchall()
+
+        for row in observation_rows:
+            if model_level and key_of(row["model_key"]) != group_key:
+                continue
+            sample = dict(row)
+            sample.pop("model_key", None)
+            samples[(row["platform"], row["item_id"], row["kind"])] = sample
 
         # New shop goods (condition "Nové") are not used-market prices.
         rows = conn.execute(
@@ -2403,7 +2435,7 @@ def get_market_samples(
         ).fetchall()
 
     for row in rows:
-        if price_group_key(row["normalized_model"]) != group_key:
+        if key_of(row["normalized_model"]) != group_key:
             continue
 
         # Bazos has no condition field: "nový, nerozbalený" in the title is
@@ -2545,8 +2577,6 @@ def upsert_auto_price(
     case recently seen listings of the group waiting for a price (or
     previously ignored) are sent back to the engine.
     """
-    from normalizer import price_group_key
-
     _validate_non_empty_string(group_key, "group_key")
 
     if not 0 < max_total_cost < market_price:
@@ -2636,10 +2666,12 @@ def upsert_auto_price(
             (_group_like_prefix(group_key), since),
         ).fetchall()
 
+        # A laptop MODEL price (see normalizer.model_group_key) re-opens
+        # every configuration of that model as well.
         ids = [
             int(row["id"])
             for row in candidates
-            if price_group_key(row["normalized_model"]) == group_key
+            if _key_matches(row["normalized_model"], group_key)
         ]
 
         for db_id in ids:
@@ -3039,3 +3071,91 @@ def get_activity_summary(since: datetime) -> dict[str, Any]:
         "notifications": notifications,
         "sales": sales,
     }
+
+
+def get_recent_model_keys(*, days: int) -> list[str]:
+    """Distinct model keys of recent listings and market observations."""
+    since = (
+        datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))
+    ).isoformat()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT normalized_model AS key FROM scraped_items
+            WHERE normalized_model IS NOT NULL AND last_seen_at >= ?
+            UNION
+            SELECT DISTINCT model_key AS key FROM market_observations
+            WHERE observed_at >= ?
+            """,
+            (since, since),
+        ).fetchall()
+
+    return [str(row["key"]) for row in rows]
+
+
+def get_unpriced_laptop_models(since: datetime, limit: int = 5) -> list[dict[str, Any]]:
+    """Laptop models seen since ``since`` that have no reference price at
+    all (neither exact, group nor model level): what /price could unlock.
+
+    Grouped by the MODEL (normalizer.model_group_key) where one exists, so
+    a single /price covers every configuration.
+    """
+    from normalizer import model_group_key, price_group_key
+
+    since_db = since.astimezone(timezone.utc).isoformat()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT normalized_model, buy_now_price, seller_id, seller_name,
+                   platform, item_id
+            FROM scraped_items
+            WHERE normalized_model IS NOT NULL
+              AND buy_now_price IS NOT NULL AND buy_now_price > 0
+              AND first_seen_at >= ?
+            """,
+            (since_db,),
+        ).fetchall()
+
+    groups: dict[str, dict[str, Any]] = {}
+    priced: dict[str, bool] = {}
+
+    for row in rows:
+        key = str(row["normalized_model"])
+
+        if key.split()[0] in {"iphone", "ipad", "airpods", "macbook"}:
+            continue
+
+        if key not in priced:
+            priced[key] = _find_reference_row(key) is not None
+
+        if priced[key]:
+            continue
+
+        label = model_group_key(key) or price_group_key(key)
+        entry = groups.setdefault(label, {"model": label, "prices": [], "sellers": set()})
+        entry["prices"].append(int(row["buy_now_price"]))
+        entry["sellers"].add(
+            row["seller_id"] or row["seller_name"] or f"{row['platform']}:{row['item_id']}"
+        )
+
+    ranked = sorted(
+        groups.values(),
+        key=lambda entry: (len(entry["sellers"]), len(entry["prices"])),
+        reverse=True,
+    )
+
+    result = []
+    for entry in ranked[:limit]:
+        prices = sorted(entry["prices"])
+        result.append(
+            {
+                "model": entry["model"],
+                "listings": len(prices),
+                "sellers": len(entry["sellers"]),
+                "median_price": prices[len(prices) // 2],
+            }
+        )
+
+    return result

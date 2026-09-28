@@ -37,7 +37,12 @@ REPORT_PROFITS = (1_000, 1_500, 2_000, 2_500, 3_000)
 REPORT_ROIS = (0.05, 0.08, 0.10, 0.12, 0.15)
 
 
-def is_near_miss(analysis: DealAnalysis) -> bool:
+def is_near_miss(
+    analysis: DealAnalysis,
+    item: dict[str, Any] | None = None,
+) -> bool:
+    """``item`` makes the minimum profit the listing's own (laptop and
+    Aukro thresholds); without it MIN_EXPECTED_PROFIT is used."""
     ratio = float(getattr(config, "NEAR_MISS_RATIO", 0.0) or 0.0)
 
     if ratio <= 0 or analysis.is_interesting or not analysis.failed_checks:
@@ -46,14 +51,21 @@ def is_near_miss(analysis: DealAnalysis) -> bool:
     if not set(analysis.failed_checks) <= THRESHOLD_CHECKS:
         return False
 
+    min_profit = config.MIN_EXPECTED_PROFIT
+
+    if item is not None:
+        from arbitrage_engine import platform_thresholds
+
+        min_profit = platform_thresholds(item, analysis.model_key)[0]
+
     return analysis.expected_profit > 0 and analysis.expected_profit >= (
-        ratio * config.MIN_EXPECTED_PROFIT
+        ratio * min_profit
     )
 
 
 def record_if_near_miss(item: dict[str, Any], analysis: DealAnalysis) -> bool:
     """Append the offer to the log; never breaks the engine on I/O errors."""
-    if not is_near_miss(analysis):
+    if not is_near_miss(analysis, item):
         return False
 
     entry = {

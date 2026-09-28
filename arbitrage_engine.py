@@ -784,22 +784,62 @@ def calculate_total_cost(
     )
 
 
-def platform_thresholds(item: dict[str, Any]) -> tuple[int, float]:
-    """(min profit, min ROI) for this listing's platform.
+def is_laptop_key(model_key: str | None) -> bool:
+    """Windows laptops and MacBooks (not iPhone/iPad/AirPods)."""
+    return bool(model_key) and model_key.split()[0] not in {"iphone", "ipad", "airpods"}
 
-    Aukro has buyer protection and a Buy button, so a smaller margin is
-    worth taking there (AUKRO_PROFIT_FACTOR, e.g. 0.7 = 70 % of the usual
-    thresholds).  Bazos/Sbazar keep the full thresholds.
+
+def _key_for(item: dict[str, Any], model_key: str | None) -> str | None:
+    if model_key:
+        return model_key
+
+    stored = item.get("normalized_model")
+    if isinstance(stored, str) and stored.strip():
+        return stored
+
+    title = str(item.get("title") or "")
+    return normalize_model(title) if title.strip() else None
+
+
+def min_listing_price(model_key: str | None) -> int:
+    """MIN_LISTING_PRICE, or LAPTOP_MIN_LISTING_PRICE for laptops."""
+    laptop = getattr(config, "LAPTOP_MIN_LISTING_PRICE", None)
+
+    if laptop is not None and is_laptop_key(model_key):
+        return int(laptop)
+
+    return int(config.MIN_LISTING_PRICE)
+
+
+def platform_thresholds(
+    item: dict[str, Any],
+    model_key: str | None = None,
+) -> tuple[int, float]:
+    """(min profit, min ROI) for this listing.
+
+    * Laptops use LAPTOP_MIN_EXPECTED_PROFIT / LAPTOP_MIN_ROI when set:
+      they are cheaper goods, 3 000 CZK on a 7 500 CZK laptop is 40 %.
+    * Aukro has buyer protection and a Buy button, so a smaller margin is
+      worth taking there (AUKRO_PROFIT_FACTOR, e.g. 0.7 = 70 % of the
+      thresholds).  Bazos/Sbazar keep the full thresholds.
     """
+    profit = float(config.MIN_EXPECTED_PROFIT)
+    roi = float(config.MIN_ROI)
+
+    if is_laptop_key(_key_for(item, model_key)):
+        laptop_profit = getattr(config, "LAPTOP_MIN_EXPECTED_PROFIT", None)
+        laptop_roi = getattr(config, "LAPTOP_MIN_ROI", None)
+        if laptop_profit is not None:
+            profit = float(laptop_profit)
+        if laptop_roi is not None:
+            roi = float(laptop_roi)
+
     factor = 1.0
 
     if str(item.get("platform") or "").lower() == "aukro":
         factor = float(getattr(config, "AUKRO_PROFIT_FACTOR", 1.0) or 1.0)
 
-    return (
-        int(config.MIN_EXPECTED_PROFIT * factor),
-        float(config.MIN_ROI) * factor,
-    )
+    return int(profit * factor), roi * factor
 
 
 def _max_cost_for(market_price: int, min_profit: int, min_roi: float) -> int:
@@ -827,7 +867,7 @@ def condition_adjusted_reference(
         market = int(market * adjustment.factor) // 100 * 100
         max_cost = int(max_cost * adjustment.factor) // 100 * 100
 
-    min_profit, min_roi = platform_thresholds(item)
+    min_profit, min_roi = platform_thresholds(item, reference.model_key)
 
     if (min_profit, min_roi) != (int(config.MIN_EXPECTED_PROFIT), float(config.MIN_ROI)):
         relaxed = _max_cost_for(market, min_profit, min_roi) // 100 * 100
@@ -853,7 +893,7 @@ def calculate_fixed_deal(
     The market price is adjusted for the condition stated in the listing.
     """
     reference = condition_adjusted_reference(item, reference)
-    min_profit, min_roi = platform_thresholds(item)
+    min_profit, min_roi = platform_thresholds(item, reference.model_key)
     db_id = int(item["id"])
 
     buy_now_price = item.get(
@@ -982,7 +1022,7 @@ def negotiation_prices(
         reference.market_price
     )
 
-    min_profit, min_roi = platform_thresholds(item)
+    min_profit, min_roi = platform_thresholds(item, reference.model_key)
     max_cost = min(
         net_sale - min_profit,
         math.floor(net_sale / (1 + min_roi)),
@@ -1113,6 +1153,7 @@ def _save_classification(
 
 def _fixed_below_minimum(
     item: dict[str, Any],
+    model_key: str | None = None,
 ) -> bool:
     listing_mode = item.get(
         "listing_mode"
@@ -1133,7 +1174,7 @@ def _fixed_below_minimum(
 
     return (
         int(buy_now)
-        < config.MIN_LISTING_PRICE
+        < min_listing_price(_key_for(item, model_key))
     )
 
 
@@ -1145,7 +1186,7 @@ def _has_usable_fixed_price(
     if buy_now is None:
         return False
 
-    return int(buy_now) >= config.MIN_LISTING_PRICE
+    return int(buy_now) >= min_listing_price(_key_for(item, None))
 
 
 def _auction_still_running(item: dict[str, Any]) -> bool:
@@ -1286,7 +1327,7 @@ def _unknown_model_should_request_price(
     if buy_now is not None:
         return (
             int(buy_now)
-            >= config.MIN_LISTING_PRICE
+            >= min_listing_price(model_key)
         )
 
     if _has_auction(item):
@@ -1412,7 +1453,7 @@ def process_item(
     if reference is None:
         # Without a known market price the listing price is the only
         # signal, so the MIN_LISTING_PRICE gate applies here.
-        if _fixed_below_minimum(item) and not _has_auction(item):
+        if _fixed_below_minimum(item, model_key) and not _has_auction(item):
             database.update_item_status(db_id, "ignored")
             return
 
@@ -1444,7 +1485,7 @@ def process_item(
     # With a known price it is compared with the market value, not with
     # the asking price: a cheap listing of a valuable model is exactly the
     # interesting case (e.g. iPhone 13 Pro for 5 100 CZK).
-    if reference.market_price < config.MIN_LISTING_PRICE:
+    if reference.market_price < min_listing_price(model_key):
         database.update_item_status(db_id, "ignored")
         return
 
