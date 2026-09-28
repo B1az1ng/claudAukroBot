@@ -625,7 +625,16 @@ def collect_sbazar(client: Any, query: str) -> set[str]:
     url = SBAZAR_SEARCH_URL.format(query=quote(query))
     groups: set[str] = set()
 
-    for listing in scraper_sbazar.parse_search_page(client.get_html(url)):
+    try:
+        html = client.get_html(url)
+    except RuntimeError as exc:
+        # Sbazar answers a search without results with HTTP 404.
+        if "HTTP 404" in str(exc):
+            logger.info("Sbazar: no results for %r", query)
+            return groups
+        raise
+
+    for listing in scraper_sbazar.parse_search_page(html):
         found = observation_from_listing(title=listing.title, price=listing.price)
         if found is None:
             continue

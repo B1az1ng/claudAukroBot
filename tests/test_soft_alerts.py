@@ -345,3 +345,11 @@ def test_airpods_at_half_price_is_suspicious(monkeypatch: pytest.MonkeyPatch) ->
     analysis = engine.calculate_fixed_deal(item, reference)
 
     assert "not_suspiciously_cheap" in analysis.failed_checks
+
+
+def test_sbazar_search_without_results_is_not_an_error() -> None:
+    class Client:
+        def get_html(self, url: str) -> str:
+            raise RuntimeError(f"Sbazar returned HTTP 404 for {url}")
+
+    assert market_builder.collect_sbazar(Client(), "asus rog zephyrus g14") == set()
