@@ -3159,3 +3159,9 @@ def get_unpriced_laptop_models(since: datetime, limit: int = 5) -> list[dict[str
         )
 
     return result
+
+
+def reset_market_query_times() -> int:
+    """Make every market query due now (e.g. after adding a new site)."""
+    with _connect() as conn:
+        return conn.execute("UPDATE market_queries SET last_run_at = NULL").rowcount

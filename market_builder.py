@@ -527,6 +527,7 @@ def collect_bazos(client: Any, query: str) -> set[str]:
 
 
 SBAZAR_SEARCH_URL = "https://www.sbazar.cz/hledej/{query}"
+SBAZAR_BACKFILL_STATE = "market_sbazar_backfill"
 
 
 def collect_sbazar(client: Any, query: str) -> set[str]:
@@ -891,6 +892,15 @@ def run_forever() -> None:
     except Exception:
         logger.exception("Re-deriving model keys failed")
 
+    # Sbazar samples came after the first passes: without this, queries run
+    # before would add Sbazar prices only after MARKET_REFRESH_HOURS.
+    if getattr(config, "MARKET_SBAZAR_ENABLED", True) and database.get_state(
+        SBAZAR_BACKFILL_STATE
+    ) is None:
+        reset = database.reset_market_query_times()
+        database.set_state(SBAZAR_BACKFILL_STATE, "done")
+        logger.info("Sbazar prices: all %d market queries run once now", reset)
+
     with scraper_bazos.BazosClient() as bazos_client, \
             scraper_aukro.AukroClient() as aukro_client, \
             scraper_sbazar.SbazarClient() as sbazar_client:
@@ -910,7 +920,11 @@ def run_forever() -> None:
                 # Every stored price, also of groups no current query
                 # touches: prices without recent data are removed.
                 try:
-                    recompute_all_auto_prices()
+                    kept = recompute_all_auto_prices()
+                    logger.info(
+                        "Automatic prices re-evaluated (incl. laptop models): %d priced",
+                        kept,
+                    )
                 except Exception:
                     logger.exception("Daily price re-evaluation failed")
 

@@ -118,3 +118,11 @@ def test_file_logging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
             if handler not in before:
                 handler.close()
                 root.removeHandler(handler)
+
+
+def test_sbazar_backfill_makes_queries_due_once(temp_database: Path) -> None:
+    database.mark_market_query("iphone 13", "ok", 5)
+    assert database.get_due_market_queries(["iphone 13"], refresh_hours=24) == []
+
+    assert database.reset_market_query_times() == 1
+    assert database.get_due_market_queries(["iphone 13"], refresh_hours=24) == ["iphone 13"]
