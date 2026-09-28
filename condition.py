@@ -13,8 +13,19 @@ from dataclasses import dataclass
 from typing import Any
 
 
-MIN_FACTOR = 0.80
+MIN_FACTOR = 0.75
 MAX_FACTOR = 1.05
+
+# Market-price discount per minor defect (a used-market buyer's haircut
+# that also covers the repair).
+MINOR_DEFECT_PENALTIES: dict[str, tuple[float, str]] = {
+    "battery_issue": (0.10, "батарея неисправна"),
+    "webcam_issue": (0.05, "не работает веб-камера"),
+    "port_issue": (0.05, "не работает разъём"),
+    "key_issue": (0.05, "не работает клавиша/кнопка"),
+    "touchpad_issue": (0.05, "дефект тачпада/сканера"),
+    "cosmetic_crack": (0.05, "трещина на корпусе"),
+}
 
 # "baterie 85 %", "kondice baterie: 85%", "stav baterie 85", "battery 85%",
 # "85 % baterie", "zdraví baterie 91 %".
@@ -41,7 +52,9 @@ _LIKE_NEW_RE = re.compile(
 
 _WEAR_WORD = (
     r"(?:po[sš]kr[aá]b\w*|[sš]kr[aá]b\w*|od[eě]r\w*|opr[yý]sk\w*|"
-    r"opot[rř]eb\w*|[sš]r[aá]m\w*|d[ůu]l(?:ek|k)\w*|prom[aá]čk\w*)"
+    r"opot[rř]eb\w*|[sš]r[aá]m\w*|d[ůu]l(?:ek|k)\w*|prom[aá]čk\w*|"
+    # "četné kosmetické vady", "kosmetické nedostatky"
+    r"kosmetick\w*\s+(?:vad\w*|nedostat\w*|po[sš]kozen\w*))"
 )
 
 _WEAR_RE = re.compile(r"\b" + _WEAR_WORD, re.IGNORECASE)
@@ -133,6 +146,16 @@ def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
     if is_iphone and _BOX_RE.search(text):
         factor += 0.01
         reasons.append("с коробкой (+1%)")
+
+    # Minor defects found by the classifier (listing_classifier
+    # find_minor_defects): the listing is still a candidate, but cheaper.
+    flags = item.get("risk_flags") or []
+    if isinstance(flags, str):
+        flags = [flags]
+    for flag, (penalty, label) in MINOR_DEFECT_PENALTIES.items():
+        if f"minor_{flag}" in flags:
+            factor -= penalty
+            reasons.append(f"{label} (−{round(penalty * 100)}%)")
 
     factor = round(min(MAX_FACTOR, max(MIN_FACTOR, factor)), 3)
 

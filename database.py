@@ -3165,3 +3165,56 @@ def reset_market_query_times() -> int:
     """Make every market query due now (e.g. after adding a new site)."""
     with _connect() as conn:
         return conn.execute("UPDATE market_queries SET last_run_at = NULL").rowcount
+
+
+def get_unkeyed_recent_items(*, days: float) -> list[dict[str, Any]]:
+    """Recently seen listings the normalizer could not read (ignored)."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, description, condition
+            FROM scraped_items
+            WHERE normalized_model IS NULL
+              AND status = 'ignored'
+              AND last_seen_at >= ?
+            """,
+            (since,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def assign_models_and_reopen(changes: list[tuple[int, str]]) -> int:
+    """Give still-unkeyed listings their new model key and analyse again."""
+    changed = 0
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for db_id, key in changes:
+            changed += conn.execute(
+                "UPDATE scraped_items SET normalized_model = ?, status = 'new' "
+                "WHERE id = ? AND normalized_model IS NULL AND status = 'ignored'",
+                (key, db_id),
+            ).rowcount
+
+    return changed
+
+
+def reopen_ignored_items(ids: list[int], *, days: float) -> int:
+    """Send recently seen ignored listings back to the engine (their model
+    key changed, so their price may have become known)."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    changed = 0
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for db_id in ids:
+            changed += conn.execute(
+                "UPDATE scraped_items SET status = 'new' "
+                "WHERE id = ? AND status = 'ignored' AND last_seen_at >= ?",
+                (db_id, since),
+            ).rowcount
+
+    return changed

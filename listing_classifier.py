@@ -84,6 +84,10 @@ _DEVICE_MARKERS: tuple[str, ...] = (
     r"\bhp\b",
     r"\bdell\b",
     r"\bmsi\b",
+    r"\b(?:gigabyte|aorus|razer|matebook|thinkpad|thinkbook|zbook|latitude|"
+    r"precision|vostro|inspiron|xps|elitebook|probook|omen|victus|legion|ideapad|"
+    r"vivobook|zenbook|rog|tuf|travelmate|extensa|aspire|nitro|predator|alienware)\b",
+    r"\bsurface\s+(?:laptop|book)\b",
 )
 
 
@@ -306,15 +310,40 @@ _AIRPODS_PART_RE = re.compile(
 )
 
 
+# "iPhone 15 Pro Max díly - popisek", "MacBook Pro 13 2016 spodní kryt",
+# "Dell Latitude 5420 5430 6320 6330 klávesnice" (a keyboard for several
+# models; "... CZ klávesnice" is the layout of a notebook for sale).
+_PART_TITLE_EXTRA_RE = re.compile(
+    r"\bdily\b"
+    r"|(?<!\+ )\b(?:spodni|horni|vrchni)\s+(?:kryt|vana|plast)\b"
+    r"|(?<!\bcz )(?<!\bsk )(?<!\bus )(?<!\buk )(?<!\bceska )(?<!\bnova )"
+    r"(?<!\bpodsvicena )(?<!\bslovenska )\bklavesnice\s*$"
+)
+# "iPad 10 64 GB + klávesnice", "... s klávesnicí": a device WITH a keyboard.
+_BUNDLED_KEYBOARD_RE = re.compile(
+    r"(?:\+|\bs\b|\bse\b|\bvcetne\b|\ba\b)\s*(?:\w+\s+){0,2}klavesnic\w*\s*$"
+)
+
+_WHOLE_DEVICE_SPECS_RE = re.compile(
+    r"\b(?:rtx|gtx)\s*\d{4}|\b\d{2,3}\s*hz\b|\bnotebook\b|\blaptop\b"
+)
+
+
 def _is_spare_part_title(title: str) -> bool:
-    text = _fold_keep_punctuation(title)
+    # "240HZ_ALIENWARE_RTX 5070": underscores glue words together.
+    text = _fold_keep_punctuation(title).replace("_", " ")
 
     if re.search(r"\bair\s*pods?\b", text) and _AIRPODS_PART_RE.search(text):
         return True
 
+    # "OLED 240Hz Alienware ... RTX 5070": a display TYPE in front of a whole
+    # notebook's specs, not an OLED panel for sale.
+    whole_device = bool(_WHOLE_DEVICE_SPECS_RE.search(text))
+
     return bool(
         _PART_ANYWHERE_RE.search(text)
-        or _PART_AT_START_RE.search(text)
+        or (_PART_TITLE_EXTRA_RE.search(text) and not _BUNDLED_KEYBOARD_RE.search(text))
+        or (_PART_AT_START_RE.search(text) and not whole_device)
         or _PART_AFTER_SEPARATOR_RE.search(text)
         or _PART_AFTER_CAPACITY_RE.search(text)
     )
@@ -627,7 +656,86 @@ _NON_DEVICE_FAILURE_PATTERNS: tuple[str, ...] = (
     r"\badapter\s+nefunguje\b",
     r"\bnefunguje\s+adapter\b",
     r"\bnefunkcni\s+adapter\b",
+    # "uvedeny mobilni kontakt nefunguje": the seller's phone number.
+    r"\b(?:kontakt|telefonni\s+cislo|cislo|telefon\s+na\s+mne)\s+nefunguje\b",
 )
+
+
+# ---------------------------------------------------------------------------
+# Minor defects: a discount, not a reason to skip the listing
+# ---------------------------------------------------------------------------
+
+_BROKEN = r"(?:nefunkcni|nefunguje|nefunguji|nejde|nesnima|nereaguje|vadn\w*|nedrzi|mrtv\w*)"
+# Words that must not sit inside a "minor defect" phrase: otherwise
+# "porty usb hdmi lan displej nefunguje" would hide a broken display.
+_MAJOR_WORD = (
+    r"(?:displej|display|lcd|obrazovk|desk|zakladn|notebook|pocitac|ntb|zapn|"
+    r"spust|nabij|napaj|grafik|gpu|ssd|disk|ram\b|pamet|telefon|iphone|wifi|"
+    r"face|touch\s*id|zvuk|reprodukt|mikrofon)"
+)
+_NEAR = r"(?:\s+(?!" + _MAJOR_WORD + r")\S+){0,4}?\s+"
+
+# Cheap to fix on a notebook: a laptop battery, a webcam, one port or key.
+# Each (flag, patterns) - the phrase is removed before the "nefunkcni =
+# whole device broken" rule, so it no longer rejects the listing.
+_MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
+    "battery_issue": (
+        r"\b(?:baterie|baterii|baterka|akumulator)" + _NEAR + _BROKEN,
+        r"\b" + _BROKEN + r"\s+(?:baterie|baterii|baterka|akumulator)\b",
+        r"\bbaterie\s+(?:na\s+vymenu|k\s+vymene|odesla|hlasi\s+servis)\b",
+    ),
+    "port_issue": (
+        r"\b(?:hdmi|usb\S*|lan|rj-45|jack|port\w*|konektor\w*|ctecka\s+karet|"
+        r"thunderbolt|displayport)" + _NEAR + _BROKEN,
+        r"\b" + _BROKEN + r"\s+(?:hdmi|usb\S*|lan|jack|port\w*|thunderbolt)\b",
+    ),
+    "key_issue": (
+        r"\b(?:klavesa|klavesy|klaves|sipka|sipky|mezernik|enter|"
+        r"(?:leve|prave)\s+tlacitko(?:\s+touchpadu)?|tlacitko\s+touchpadu)"
+        + _NEAR + _BROKEN,
+        r"\b" + _BROKEN + r"\s+(?:klavesa|sipka|sipky|mezernik|(?:leve|prave)\s+tlacitko)\b",
+    ),
+    "webcam_issue": (
+        r"\b(?:web\s*kamer\w*|webkamer\w*|integrovan\w*\s+kamer\w*|"
+        r"(?:predni\s+)?kamer\w*)" + _NEAR + _BROKEN,
+        r"\b" + _BROKEN + r"\s+(?:web\s*kamer\w*|webkamer\w*|kamer\w*)\b",
+    ),
+    "touchpad_issue": (
+        r"\b(?:" + _BROKEN + r"\s+)?hapticka\s+odezva(?:\s+trackpadu|\s+touchpadu)?(?:\s+" + _BROKEN + r")?",
+        r"\b(?:ctecka\s+otisk\w*(?:\s+prstu)?|snimac\s+otisk\w*)" + _NEAR + _BROKEN,
+    ),
+    "cosmetic_crack": (
+        r"\bprask\w*" + r"(?:\s+(?!" + _MAJOR_WORD + r")\S+){0,2}?\s+(?:na|u|v|ve)\s+"
+        r"(?:(?!" + _MAJOR_WORD + r")\w+\s+)?"
+        r"(?:rameck\w*|ramu|krytu|plastu|plast\w*|rohu|roh|touchpad\w*|spodk\w*|pantu|panty|"
+        r"podlozk\w*|opern\w*|palmrest\w*|sasi)\b",
+        r"\b(?:rameck\w*|kryt|plast|roh|spodek)\w*\s+(?:je\s+)?prask\w*",
+    ),
+}
+
+# Only notebooks: an iPhone camera/port/fingerprint failure is serious.
+_LAPTOP_ONLY_MINOR = {"webcam_issue", "port_issue", "key_issue", "touchpad_issue", "cosmetic_crack"}
+
+# A sales text about OTHER devices' batteries ("baterie ... u vetsiny
+# pouzitych notebooku ... zcela nefunkcni") must not mark this one broken.
+_BATTERY_CONTEXT_RE = re.compile(
+    r"\bbateri\w*(?:\s+\S+){0,12}?\s+(?:zcela\s+)?nefunkcni\b"
+)
+
+
+def find_minor_defects(text: str, *, laptop: bool) -> tuple[list[str], str]:
+    """(flags, text without those phrases)."""
+    flags: list[str] = []
+
+    for flag, patterns in _MINOR_DEFECT_PATTERNS.items():
+        if not laptop and flag in _LAPTOP_ONLY_MINOR:
+            continue
+        for pattern in patterns:
+            if re.search(pattern, text):
+                flags.append(flag)
+                text = re.sub(pattern, " ", text)
+
+    return flags, re.sub(r"\s+", " ", text).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -805,10 +913,19 @@ def classify_listing(
 
     damage_text = _remove_benign_damage(combined_text)
 
+    # Notebook = a device title that is not an iPhone/iPad/AirPods.
+    is_laptop = item_type == "device" and not re.search(
+        r"\b(?:iphone|ipad|air\s*pods?)\b", title_text
+    )
+    minor_flags, damage_text = find_minor_defects(damage_text, laptop=is_laptop)
+    # Text for the "whole device broken" rule: minor defects and sales talk
+    # about other devices' batteries removed.
+    minor_combined = _BATTERY_CONTEXT_RE.sub(" ", damage_text)
+
     risk_flags = _find_matching_patterns(
         damage_text,
         _RISK_PATTERNS,
-    )
+    ) + [f"minor_{flag}" for flag in minor_flags]
 
     # ------------------------------------------------------------------
     # Structured marketplace condition
@@ -1009,7 +1126,7 @@ def classify_listing(
     # ------------------------------------------------------------------
 
     if _is_entire_device_nonfunctional(
-        combined_text
+        minor_combined
     ):
         return ClassificationResult(
             decision="reject",

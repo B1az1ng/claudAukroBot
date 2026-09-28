@@ -43,12 +43,12 @@ MIN_PLAUSIBLE_PRICE_RATIO = 0.1
 _TARGET_LISTING_RE = re.compile(
     r"\b(?:"
     r"iphone|ipad|air\s*pods?|macbook|notebook|laptop|ultrabook|"
-    r"acer|aspire|travelmate|nitro|predator|"
+    r"acer|aspire|travelmate|extensa|nitro|predator|"
     r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|"
     r"asus|rog|tuf|vivobook|zenbook|expertbook|"
-    r"hp|omen|victus|elitebook|probook|zbook|"
-    r"dell|xps|latitude|inspiron|alienware|"
-    r"msi"
+    r"hp|omen|victus|elitebook|probook|zbook|omnibook|"
+    r"dell|xps|latitude|inspiron|vostro|alienware|"
+    r"msi|gigabyte|aorus|razer|matebook|surface\s+(?:laptop|book)"
     r")\b",
     re.IGNORECASE,
 )
@@ -74,11 +74,12 @@ _AMBIGUOUS_SERIES_RE = re.compile(
 _STRONG_DEVICE_TITLE_RE = re.compile(
     r"\b(?:"
     r"iphone|ipad|air\s*pods?|macbook|notebook|laptop|ultrabook|"
-    r"aspire|travelmate|nitro|predator|"
+    r"aspire|travelmate|extensa|nitro|predator|"
     r"thinkpad|thinkbook|legion|loq|ideapad|"
     r"rog|tuf|vivobook|zenbook|expertbook|"
-    r"omen|victus|elitebook|probook|zbook|envy|pavilion|spectre|"
-    r"xps|latitude|inspiron|alienware|vostro"
+    r"omen|victus|elitebook|probook|zbook|omnibook|envy|pavilion|spectre|"
+    r"xps|latitude|inspiron|alienware|vostro|aorus|matebook|"
+    r"surface\s+(?:laptop|book)"
     r")\b",
     re.IGNORECASE,
 )
@@ -419,6 +420,18 @@ def price_group_is_specific(model_key: str) -> bool:
         )
 
     return _has_cpu(group) or _has_gpu(group) or _has_model_code(group)
+
+
+_NOT_LAPTOP_TITLE_RE = re.compile(r"\b(?:iphone|ipad|air\s*pods?)\b", re.IGNORECASE)
+
+
+def looks_like_laptop_title(title: str) -> bool:
+    """A notebook by its title (brand, product line or the word), even when
+    the model itself cannot be read from it."""
+    return bool(
+        (_TARGET_LISTING_RE.search(title) or _AMBIGUOUS_SERIES_RE.search(title))
+        and not _NOT_LAPTOP_TITLE_RE.search(title)
+    )
 
 
 def _looks_like_target_listing(

@@ -1333,11 +1333,8 @@ def _build_deal_dedupe_key(
     )
 
 
-def _deal_already_announced(
-    db_id: int,
-    item: dict[str, Any],
-) -> bool:
-    """Was this listing announced before at (about) this price or lower?
+def _announced_deal_prices(db_id: int) -> list[int]:
+    """Buy-now prices this listing was already announced at.
 
     Keys have the form ``deal:<buy_now>:<shipping>:<fee>``.
     """
@@ -1351,6 +1348,16 @@ def _deal_already_announced(
             previous.append(int(key.split(":")[1]))
         except (IndexError, ValueError):
             continue
+
+    return previous
+
+
+def _deal_already_announced(
+    db_id: int,
+    item: dict[str, Any],
+) -> bool:
+    """Was this listing announced before at (about) this price or lower?"""
+    previous = _announced_deal_prices(db_id)
 
     if not previous:
         return False
@@ -1420,6 +1427,7 @@ def _build_deal_message(
     expected_profit: int,
     roi: float,
     negotiation: tuple[int, int] | None = None,
+    previous_price: int | None = None,
 ) -> str:
     platform = (
         str(
@@ -1453,7 +1461,14 @@ def _build_deal_message(
             else ""
         )
         + "\n\n"
-        "Цена товара: "
+        + (
+            "📉 <b>Цена снижена</b>: "
+            f"{_money(previous_price)} → {_money(item.get('buy_now_price'))} "
+            "(это объявление уже приходило)\n\n"
+            if previous_price
+            else ""
+        )
+        + "Цена товара: "
         f"<b>{_money(item.get('buy_now_price'))}</b>\n"
         "Доставка: "
         f"{_money(_shipping_price(item))}"
@@ -1623,6 +1638,7 @@ def _process_ready_deal(
         ),
         roi=analysis.roi,
         negotiation=negotiation_prices(item, reference),
+        previous_price=min(_announced_deal_prices(db_id), default=None),
     )
 
     sent_message = _send_html(

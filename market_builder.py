@@ -117,6 +117,16 @@ DEFAULT_QUERIES: tuple[str, ...] = (
     "dell xps 13", "dell xps 15",
     "hp elitebook 840", "hp elitebook 850", "hp probook 450",
     "asus zenbook 14", "lenovo yoga slim 7", "acer swift go 14",
+    # Lines the normalizer reads since the laptop coverage update
+    "acer travelmate p2", "acer aspire go 15",
+    "dell vostro", "dell latitude 5410", "dell latitude 5400", "dell latitude 7400",
+    "lenovo thinkbook 14", "lenovo thinkbook 15", "lenovo thinkbook 16",
+    "lenovo v15 g4", "lenovo v14", "lenovo ideapad slim 3", "lenovo ideapad slim 5",
+    "lenovo ideapad 5 pro", "lenovo legion slim 5", "lenovo thinkpad t480",
+    "lenovo thinkpad t490", "lenovo thinkpad t14 gen 2", "lenovo thinkpad x1 carbon gen 9",
+    "asus vivobook s14", "asus vivobook 16x", "asus tuf f15", "asus rog flow",
+    "hp zbook", "hp probook 450 g8", "hp 250 g8", "hp pavilion 15", "hp envy x360",
+    "msi gf63", "gigabyte aorus", "microsoft surface laptop",
 )
 
 BAZOS_SEARCH_URL = (
@@ -335,7 +345,11 @@ def estimate_price(
     percentile = config.MARKET_PRICE_PERCENTILE
 
     if model_level:
-        p25, p75 = _percentile(clean_all, 25), _percentile(clean_all, 75)
+        # Spread of ALL sellers, before outlier removal: when a "model" mixes
+        # generations (ThinkPad T14 Gen 1 ... Gen 4, X1 Carbon 2015 ... 2023),
+        # the newer, pricier ones are exactly what outlier removal would drop.
+        raw = asks + sold
+        p25, p75 = _percentile(raw, 25), _percentile(raw, 75)
         if p25 <= 0 or p75 > MODEL_LEVEL_MAX_SPREAD * p25:
             return None
         percentile = max(20, percentile - MODEL_LEVEL_PERCENTILE_DROP)
@@ -804,7 +818,32 @@ def refresh_model_keys() -> tuple[int, int]:
         database.replace_normalized_models(item_changes) if item_changes else 0
     )
 
-    return len(updates) + changed_items, len(deletions)
+    # Listings still on the sites whose key changed, or that the previous
+    # normalizer could not read at all (e.g. new laptop lines), are analysed
+    # again right away instead of waiting to be re-listed.
+    recent_days = max(1.0, float(config.STALE_LISTING_HOURS) / 24)
+    reopened = database.reopen_ignored_items(
+        [db_id for db_id, _, new_key in item_changes if new_key],
+        days=recent_days,
+    )
+
+    newly_keyed: list[tuple[int, str]] = []
+    for row in database.get_unkeyed_recent_items(days=recent_days):
+        if classify_listing(
+            str(row["title"]), row["description"], row["condition"]
+        ).decision != "accept":
+            continue
+        new_key = _normalize_item_model(row)
+        if new_key:
+            newly_keyed.append((int(row["id"]), new_key))
+
+    if newly_keyed:
+        reopened += database.assign_models_and_reopen(newly_keyed)
+
+    if reopened:
+        logger.info("Re-analysing %d listing(s) with new/changed model keys", reopened)
+
+    return len(updates) + changed_items + len(newly_keyed), len(deletions)
 
 
 def recompute_all_auto_prices() -> int:

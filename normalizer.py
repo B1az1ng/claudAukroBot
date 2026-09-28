@@ -53,6 +53,10 @@ WINDOWS_BRANDS: tuple[str, ...] = (
     "dell",
     "msi",
     "alienware",
+    "gigabyte",
+    "microsoft",
+    "huawei",
+    "razer",
 )
 
 
@@ -458,6 +462,15 @@ def _extract_cpu(text: str) -> str | None:
 
         return result
 
+    # Intel Core 3/5/7 series 1 without "Ultra" ("Core 5 120U", "Core 7 150U").
+    match = re.search(
+        r"\b(?:intel\s+)?core\s+([357])\s+(\d{3}[a-z]{0,2})\b",
+        text,
+    )
+
+    if match:
+        return f"core {match.group(1)} {match.group(2)}"
+
     # Intel i3/i5/i7/i9.
     match = re.search(
         r"\b(?:intel\s+)?(?:core\s+)?"
@@ -474,6 +487,15 @@ def _extract_cpu(text: str) -> str | None:
             return f"{family}-{match.group(2)}"
 
         return family
+
+    # A bare Ryzen mobile model ("Legion 5600H", "7735HS"): the digit
+    # after the generation gives the tier (x6xx = Ryzen 5, x8xx = Ryzen 7).
+    match = re.search(r"\b([3-9])([1-9])(\d{2})(hs|hx|h|u)\b", text)
+
+    # "Intel 8350U" without "i5" is an Intel chip, not a Ryzen.
+    if match and not re.search(r"\b(?:intel|core|celeron|pentium|xeon)\b", text):
+        tier = {"1": 3, "2": 3, "3": 5, "4": 5, "5": 5, "6": 5, "7": 7, "8": 7, "9": 9}[match.group(2)]
+        return f"ryzen {tier} {''.join(match.groups())}"
 
     return None
 
@@ -842,78 +864,128 @@ def _normalize_macbook(
 # Windows laptops
 # ---------------------------------------------------------------------------
 
+# Generation suffix of business lines: "g4", "gen 4", "gen. 4", "gen4".
+_GEN = r"(?:\s+(?:g|gen\.?\s*)\d+[a-z]?)?"
+
 SERIES_PATTERNS: dict[str, tuple[str, ...]] = {
     "acer": (
         r"\bnitro\s+v\s*(?:15|16|17)\b",
-        r"\bnitro\s+(?:5|16|17)\b",
+        r"\bnitro\s+(?:5|7|16|17)\b",
         r"\bpredator\s+helios\s+neo\s+\d{2}\b",
         r"\bpredator\s+helios\s+\d{2,3}\b",
+        r"\bpredator\s+triton\s+\d{3}\b",
+        r"\baspire\s+go\s+\d{2}\b",
         r"\baspire\s+[a-z]?\d+[a-z0-9-]*\b",
         r"\bswift\s+go\s+\d+\b",
+        r"\bswift\s+(?:x|edge)\s+\d{2}\b",
         r"\bswift\s+\d+\b",
+        r"\btravelmate\s+(?:spin\s+)?[a-z]\d+[a-z0-9-]*\b",
+        r"\bextensa\s+(?:ex)?\d+[a-z0-9-]*\b",
     ),
     "lenovo": (
+        r"\blegion\s+slim\s+\d+i?\b",
         r"\blegion\s+\d+\s+pro\b",
-        r"\blegion\s+pro\s+\d+\b",
+        r"\blegion\s+pro\s+\d+i?\b",
         r"\blegion\s+\d+i?\b",
         r"\bloq\s+\d{2}[a-z0-9-]*\b",
         r"\bideapad\s+gaming\s+\d+\b",
-        r"\bideapad\s+[a-z]?\d+[a-z0-9-]*\b",
-        r"\bthinkpad\s+x1\s+(?:yoga|carbon)(?:\s+g\d+)?\b",
-        r"\bthinkpad\s+[a-z]\d+[a-z0-9-]*(?:\s+g\d+)?\b",
-        r"\bthinkbook\s+\d{2}g\d+(?:\s+[a-z0-9]+)?\b",
+        r"\bideapad\s+(?:slim|flex|pro)\s+\d+[a-z]?\b",
+        r"\bideapad\s+[a-z]?\d+[a-z0-9-]*(?:\s+pro)?\b",
+        r"\bthinkpad\s+x1\s+(?:yoga|carbon|nano|extreme)" + _GEN + r"\b",
+        r"\bthinkpad\s+[a-z]\d+[a-z0-9-]*" + _GEN + r"\b",
+        # "Lenovo T14s gen 4", "Lenovo E330" without the word ThinkPad.
+        r"\b[telpx]\d{2,3}[sp]?" + _GEN + r"\b",
+        r"\bthinkbook\s+\d{2}\s*g\d+(?:\s+[a-z]{3})?\b",
+        r"\bthinkbook\s+\d{2}[a-z]?\b",
+        r"\bv1[3-7]" + _GEN + r"\b",
         r"\byoga\s+slim\s+\d+\b",
         r"\byoga\s+\d+\b",
     ),
     "asus": (
-        r"\brog\s+strix\s+[a-z]\d{2}\b",
+        r"\brog\s+strix\s+(?:scar\s+)?[a-z]\d{2}\b",
         r"\brog\s+zephyrus\s+[a-z]\d{2}\b",
-        r"\btuf\s+gaming\s+[af]\d{2}\b",
-        r"\bvivobook\s+(?:pro\s+)?\d{2}\b",
-        r"\bzenbook\s+(?:pro\s+)?\d{2}\b",
+        r"\brog\s+flow\s+[a-z]\d{2}\b",
+        r"\btuf\s+(?:gaming\s+)?(?:dash\s+)?[af]\d{2}\b",
+        r"\bvivobook\s+gaming\s+\d{2}\b",
+        r"\bvivobook\s+(?:pro\s+|go\s+|flip\s+|s\s*)?\d{2}x?\b",
+        r"\bzenbook\s+(?:pro\s+|duo\s+|flip\s+|s\s*)?\d{2}\b",
+        r"\bexpertbook\s+[a-z]\d+[a-z0-9]*\b",
     ),
     "hp": (
-        r"\bomen\s+\d{2}\b",
+        r"\bomen\s+(?:transcend\s+)?\d{2}\b",
         r"\bvictus\s+\d{2}\b",
         r"\bpavilion\s+gaming\s+\d{2}\b",
-        r"\belitebook\s+\d{3}\s+g\d+\b",
-        r"\bprobook\s+\d{3}\s+g\d+\b",
+        r"\belitebook\s+(?:x360\s+)?\d{3,4}\s+g\d+\b",
+        r"\belitebook\s+(?:dragonfly|[68])\s+g\d+[a-z]?\b",
+        r"\bprobook\s+(?:x360\s+)?\d{3}\s+g\d+\b",
         r"\bprobook\s+\d+\s+g\d+[a-z]?\b",
-        r"\bzbook\s+fury\s+\d+\s+g\d+\b",
+        r"\bzbook\s+(?:fury|power|studio|firefly|create)\s+(?:\d{2}u?\s+)?g\d+\b",
+        r"\bzbook\s+\d{2}u?\s+g\d+\b",
         r"\bomnibook\s+x\s+flip\s+\d{2}-[a-z0-9-]+\b",
+        r"\bomnibook\s+(?:ultra\s+|x\s+|\d\s+)?(?:flip\s+)?\d{2}\b",
+        r"\bpavilion\s+(?:x360\s+|plus\s+|aero\s+)?\d{2}\b",
+        r"\benvy\s+(?:x360\s+)?\d{2}\b",
+        r"\bspectre\s+(?:x360\s+)?\d{2}\b",
+        r"\b(?:240|245|250|255|340|440|450|470)\s+g\d+\b",
     ),
     "dell": (
         r"\bg\d{2}\s+\d{4}\b",
+        r"\bg[357]\s+(?:15|17)(?:\s+\d{4})?\b",
         r"\bxps\s+\d{2}\s*-?\s*\d{4}\b",
         r"\bxps\s+\d{2}\b",
-        r"\blatitude\s+\d{4}\b",
+        r"\blatitude\s+e?\d{4}\b",
+        # "Dell E5470" (Latitude E-series named without the line).
+        r"\be\d{4}\b",
         r"\binspiron\s+\d{2}\s*-?\s*\d{4}\b",
         r"\binspiron\s+\d{2}\b",
+        r"\bvostro\s+(?:\d{2}\s+)?\d{4}\b",
+        r"\bvostro\s+\d{2}\b",
         r"\bprecision\s+\d{4}\b",
+        r"\balienware\s+\d{2}x?\s+(?:aurora|area-51)\b",
         r"\balienware\s+[mx]\d{2}(?:\s+r\d+)?\b",
+        # 2025 naming: "Dell Pro 14 PC14250", "Dell Pro Max 16".
+        r"\bpro\s+(?:max\s+)?\d{2}(?:\s+(?:plus|premium))?\b",
     ),
     "alienware": (
         r"\balienware\s+\d{2}\s+area-51\b",
         r"\balienware\s+area-51\b",
+        r"\balienware\s+\d{2}x?\s+aurora\b",
         r"\balienware\s+[mx]\d{2}(?:\s+r\d+)?\b",
     ),
     "msi": (
         r"\bkatana\s+(?:gf)?\d{2}\b",
         r"\bcyborg\s+\d{2}\b",
         r"\bthin\s+gf\d{2}\b",
+        r"\bgf\d{2}\s+thin\b",
         r"\braider\s+ge\d{2}\b",
         r"\bvector\s+gp\d{2}\b",
         r"\bstealth\s+\d{2}\b",
+        r"\b(?:gt|gs|ge|gl|gp|gf)\d{2}[a-z]?(?:\s+(?:titan|stealth|raider|leopard|thin))?\b",
+        r"\b(?:titan|sword|pulse|crosshair|alpha|bravo)\s+\d{2}\b",
         r"\bprestige\s+\d{2}\b",
         r"\bmodern\s+\d{2}\b",
-        r"\bbravo\s+\d{2}\b",
+    ),
+    "gigabyte": (
+        r"\baorus\s+\d{2}[a-z]?\b",
+        r"\baero\s+\d{2}\b",
+        r"\bg[56]\s+[a-z]{2}\b",
+    ),
+    "microsoft": (
+        r"\bsurface\s+laptop\s+(?:studio\s+|go\s+)?\d+\b",
+        r"\bsurface\s+book\s+\d+\b",
+    ),
+    "huawei": (
+        r"\bmatebook\s+(?:d\s*\d{2}|x\s+pro|\d{2}s?)\b",
+    ),
+    "razer": (
+        r"\bblade\s+\d{2}\b",
     ),
 }
 
 
 MODEL_CODE_PATTERNS: dict[str, tuple[str, ...]] = {
     "acer": (
-        r"\banv\d{2}-\d{2,3}[a-z0-9-]*\b",
+        r"\banv-?\d{2}-\d{2,3}[a-z0-9-]*\b",
         r"\ba\d{3}-\d{2}[a-z0-9-]*\b",
         r"\bsfg\d{2}-\d{2}[a-z0-9-]*\b",
         r"\ban\d{3,4}-\d{2,3}[a-z0-9-]*\b",
@@ -932,10 +1004,14 @@ MODEL_CODE_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\d{3,4}[a-z0-9-]{0,16}\b",
     ),
     "hp": (
-        r"\b(?:15|16|17)-[a-z]{1,3}\d{3,5}[a-z0-9]*\b",
+        r"\b(?:14|15|16|17)s?-[a-z]{1,3}\d{3,5}[a-z0-9]*\b",
     ),
     "dell": (),
     "alienware": (),
+    "gigabyte": (),
+    "microsoft": (),
+    "huawei": (),
+    "razer": (),
     "msi": (
         r"\bms-\d{4}\b",
         r"\b[a-z]\d{2}[a-z]{2,5}\b",
@@ -959,10 +1035,13 @@ def _extract_brand(
     inferred_families: tuple[tuple[str, str], ...] = (
         ("lenovo", r"\b(?:thinkpad|thinkbook|legion|loq|ideapad)\b"),
         ("asus", r"\b(?:rog|tuf|vivobook|zenbook|expertbook)\b"),
-        ("acer", r"\b(?:nitro|predator|swift|aspire|travelmate)\b"),
-        ("hp", r"\b(?:omen|victus|elitebook|probook|zbook)\b"),
-        ("dell", r"\b(?:xps|latitude|inspiron|precision)\b"),
+        ("acer", r"\b(?:nitro|predator|swift|aspire|travelmate|extensa)\b"),
+        ("hp", r"\b(?:omen|victus|elitebook|probook|zbook|omnibook|pavilion|envy|spectre)\b"),
+        ("dell", r"\b(?:xps|latitude|inspiron|precision|vostro)\b"),
         ("msi", r"\b(?:katana|cyborg|raider|vector|stealth)\b"),
+        ("gigabyte", r"\baorus\b"),
+        ("microsoft", r"\bsurface\s+(?:laptop|book)\b"),
+        ("huawei", r"\bmatebook\b"),
     )
 
     for brand, pattern in inferred_families:
@@ -979,6 +1058,14 @@ def _canonical_series(series: str) -> str:
     ``Inspiron 15-3520`` == ``Inspiron 15 3520``.
     """
     series = re.sub(r"\bnitro v(\d{2})\b", r"nitro v \1", series)
+    # "gen 4" / "gen. 4" / "gen4" == "g4" (ThinkPad, ThinkBook, V15...).
+    series = re.sub(r"\bgen\.?\s*(\d+)", r"g\1", series)
+    # Same form as before: "thinkbook 16g4" (stored keys use it).
+    series = re.sub(r"\bthinkbook (\d{2}) g(\d+)", r"thinkbook \1g\2", series)
+    series = re.sub(r"\b(vivobook|zenbook) s (\d{2})\b", r"\1 s\2", series)
+    # "TUF F15" is the "TUF Gaming F15" line.
+    series = re.sub(r"\btuf ([af]\d{2})\b", r"tuf gaming \1", series)
+    series = re.sub(r"\bgf(\d{2}) thin\b", r"thin gf\1", series)
     series = re.sub(
         r"\b(xps|inspiron) (\d{2})-(\d{4})\b",
         r"\1 \2 \3",
@@ -1025,9 +1112,46 @@ def _extract_model_code(
     return None
 
 
+# Product lines written as two words ("Vivo Book", "Think Pad").
+_SPLIT_LINE_RE = re.compile(
+    r"\b(vivo|zen|think|idea|elite|pro|z|omni|expert|travel)\s+"
+    r"(book|pad|mate)\b"
+)
+_SPLIT_LINES = {
+    "vivo book", "zen book", "think pad", "think book", "idea pad",
+    "elite book", "pro book", "z book", "omni book", "expert book",
+    "travel mate",
+}
+
+# Gaming family word + GPU identifies the price level even without the
+# series number ("Lenovo Legion 5600H/RTX 3060", "Acer Nitro RTX 4060").
+_GAMING_FAMILY_RE = re.compile(
+    r"\b(legion|loq|nitro|predator|rog|tuf|omen|victus|katana|aorus)\b"
+)
+
+
+# Graphics cards, desktops and consoles of gaming brands.
+_NOT_A_LAPTOP_RE = re.compile(
+    r"\b(?:tower|desktop|sestava|pc\s+skrin\w*|grafick\w*|graphics\s+card|"
+    r"ally|handheld|monitor)\b"
+)
+
+
+def _join_split_lines(text: str) -> str:
+    return _SPLIT_LINE_RE.sub(
+        lambda match: (
+            match.group(1) + match.group(2)
+            if f"{match.group(1)} {match.group(2)}" in _SPLIT_LINES
+            else match.group(0)
+        ),
+        text,
+    )
+
+
 def _normalize_windows_laptop(
     text: str,
 ) -> str | None:
+    text = _join_split_lines(text)
     brand = _extract_brand(text)
 
     if brand is None:
@@ -1042,6 +1166,38 @@ def _normalize_windows_laptop(
         brand,
         text,
     )
+    if model_code:
+        # "ANV-15-41" == "ANV15-41" (Acer Nitro V).
+        model_code = re.sub(r"^(anv|an|phn|ph|sfg|pt)-(\d)", r"\1\2", model_code)
+
+    if series is not None:
+        # Model named without its line: "Lenovo T480", "Dell E5470".
+        if brand == "lenovo" and re.fullmatch(r"[telpx]\d{2,3}[sp]?(?: g\d+[a-z]?)?", series):
+            # "Lenovo Tab P11" is a tablet, not a ThinkPad P11.
+            series = (
+                None
+                if re.search(r"\b(?:tab|tablet|pad)\b", text)
+                else f"thinkpad {series}"
+            )
+        elif brand == "dell" and re.fullmatch(r"e\d{4}", series):
+            series = None if _NOT_A_LAPTOP_RE.search(text) else f"latitude {series}"
+        elif brand == "dell" and series.startswith("pro ") and _NOT_A_LAPTOP_RE.search(text):
+            series = None
+
+    if (
+        series is None
+        and (
+            model_code
+            or (
+                _extract_gpu(text)
+                and (_extract_cpu(text) or re.search(r"\b(?:notebook|laptop|ntb)\b", text))
+            )
+        )
+        and not _NOT_A_LAPTOP_RE.search(text)
+    ):
+        family = _GAMING_FAMILY_RE.search(text)
+        if family:
+            series = family.group(1)
 
     # A brand alone is too vague. Require at least an identifiable
     # product line or manufacturer model code.
@@ -1168,7 +1324,7 @@ _GPU_IN_KEY_RE = re.compile(
 )
 _CPU_IN_KEY_RE = re.compile(
     r"\b(?:i[3579](?:-\d{4,5}[a-z0-9]*)?|ryzen(?: ai)? [3579](?: \d{3,4}[a-z]{0,3})?|"
-    r"core ultra [579](?: \d{3}[a-z]{0,3})?)\b"
+    r"core ultra [579](?: \d{3}[a-z]{0,3})?|core [357] \d{3}[a-z]{0,2})\b"
 )
 
 
@@ -1176,7 +1332,8 @@ _CPU_IN_KEY_RE = re.compile(
 # GPU (or a model code that implies it) defines the price level.
 GAMING_SERIES_RE = re.compile(
     r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
-    r"katana|cyborg|raider|vector|stealth|alienware)\b"
+    r"katana|cyborg|raider|vector|stealth|alienware|aorus|titan|"
+    r"sword|pulse|crosshair|(?:gt|gs|ge|gp)\d{2}[a-z]?)\b"
 )
 
 _SPEC_TOKEN_RE = re.compile(r"(?:rtx|gtx|rx|arc|ryzen|core|i[3579](?:-\S+)?)")
@@ -1226,12 +1383,20 @@ def model_group_key(model_key: str) -> str | None:
 
     if tokens[0] == "macbook":
         # "macbook air 13 m1" for every RAM/SSD; needs the chip or the year.
-        model = [token for token in tokens if not _CAPACITY_TOKEN_RE.fullmatch(token)]
+        # Built from the canonical price group, so "13,3"" and a missing
+        # screen size ("macbook air m1") land in the same model.
+        group = _macbook_group_key(tokens).split()
+        model = [token for token in group if not _CAPACITY_TOKEN_RE.fullmatch(token)]
         if not any(re.fullmatch(r"m[1-5]|20\d\d", token) for token in model):
             return None
         return " ".join(model)
 
     head = _laptop_head(tokens)
+
+    if len(head) == 2 and len(tokens) > 2 and not GAMING_SERIES_RE.search(model_key):
+        nxt = tokens[2]
+        if _looks_like_model_code(nxt) and not _SPEC_TOKEN_RE.fullmatch(nxt):
+            head = head + [nxt]
 
     if len(head) < 3 or not any(
         any(char.isdigit() for char in token) for token in head[2:]
@@ -1259,6 +1424,14 @@ def _laptop_group_key(model_key: str) -> str:
     cpu = _CPU_IN_KEY_RE.search(model_key)
     tokens = model_key.split()
     head = _laptop_head(tokens)
+
+    # "dell latitude e5510", "acer travelmate x3410-m": the model number of
+    # a business line looks like a model code; without it the group would
+    # be "dell latitude i5" (every Latitude of a decade).
+    if len(head) == 2 and len(tokens) > 2 and not GAMING_SERIES_RE.search(model_key):
+        nxt = tokens[2]
+        if _looks_like_model_code(nxt) and not _SPEC_TOKEN_RE.fullmatch(nxt):
+            head = head + [nxt]
 
     rest = tokens[len(head):]
     model_code = (

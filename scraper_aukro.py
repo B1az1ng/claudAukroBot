@@ -2362,7 +2362,7 @@ def _card_needs_analysis_detail(
     if card.buy_now_price is None:
         return True
 
-    if card.buy_now_price >= config.MIN_LISTING_PRICE:
+    if card.buy_now_price >= _detail_price_threshold(card.title):
         return True
 
     # A CHEAP listing of a recognisable iPhone/laptop is exactly a potential
@@ -2376,20 +2376,36 @@ def _card_needs_analysis_detail(
 CHEAP_DETAIL_MIN_PRICE = 1_000
 
 
+def _detail_price_threshold(title: str) -> int:
+    """MIN_LISTING_PRICE, or the laptop minimum for notebook titles: a
+    6 000 CZK laptop is analysed by the engine, so its text must be read."""
+    from arbitrage_engine import looks_like_laptop_title, min_listing_price
+
+    if looks_like_laptop_title(title):
+        return min_listing_price("laptop")
+
+    return int(config.MIN_LISTING_PRICE)
+
+
 def _is_cheap_device_candidate(card: CategoryListing) -> bool:
+    from arbitrage_engine import looks_like_laptop_title, min_listing_price
     from listing_classifier import classify_listing
     from normalizer import normalize_model
 
     if card.buy_now_price is None or card.buy_now_price < CHEAP_DETAIL_MIN_PRICE:
         return False
 
+    if classify_listing(card.title, None, card.condition).decision == "reject":
+        return False
+
     model_key = normalize_model(card.title)
 
     if model_key is None:
-        return False
-
-    if classify_listing(card.title, None, card.condition).decision == "reject":
-        return False
+        # "Notebook Dell Latitude - 14" / i7-8665U": the model number is often
+        # only in the description, which is exactly what this request reads.
+        return looks_like_laptop_title(card.title) and (
+            card.buy_now_price >= min_listing_price("laptop")
+        )
 
     # Known model worth less than MIN_LISTING_PRICE is ignored by the engine
     # anyway (e.g. iPhone 11 at ~3 000 CZK): no point reading its page.
@@ -2399,7 +2415,7 @@ def _is_cheap_device_candidate(card: CategoryListing) -> bool:
         logger.debug("Reference lookup failed for %s", model_key, exc_info=True)
         reference = None
 
-    if reference is not None and reference.market_price < config.MIN_LISTING_PRICE:
+    if reference is not None and reference.market_price < min_listing_price(model_key):
         return False
 
     return True

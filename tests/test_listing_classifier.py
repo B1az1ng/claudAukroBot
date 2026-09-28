@@ -256,10 +256,6 @@ def test_management_or_bios_lock_requires_review(
             "Dell XPS WiFi nefunguje",
             "wifi_issue",
         ),
-        (
-            "Lenovo ThinkPad USB port nefunguje",
-            "usb_issue",
-        ),
     ],
 )
 def test_major_component_defect_requires_review(
