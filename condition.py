@@ -25,6 +25,7 @@ MINOR_DEFECT_PENALTIES: dict[str, tuple[float, str]] = {
     "key_issue": (0.05, "не работает клавиша/кнопка"),
     "touchpad_issue": (0.05, "дефект тачпада/сканера"),
     "cosmetic_crack": (0.05, "трещина на корпусе"),
+    "display_pixel": (0.05, "битый пиксель"),
 }
 
 # "baterie 85 %", "kondice baterie: 85%", "stav baterie 85", "battery 85%",

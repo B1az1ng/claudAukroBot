@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 import config
 import database
-from arbitrage_engine import condition_adjusted_reference
+from arbitrage_engine import _get_platform_fee, condition_adjusted_reference
 from contracts import ReferencePrice, ScrapedItem
 
 
@@ -179,18 +179,8 @@ def calculate_current_total(
         item.get("shipping_price")
     )
 
-    raw_fee = item.get(
-        "platform_fee"
-    )
-
-    if raw_fee is None:
-        fee = _non_negative_int(
-            config.DEFAULT_PLATFORM_FEE
-        )
-    else:
-        fee = _non_negative_int(
-            raw_fee
-        )
+    # The fee is charged on the winning bid (engine rule).
+    fee = _get_platform_fee(item, price)
 
     return (
         price
@@ -418,14 +408,7 @@ def _build_payload(
         item.get("shipping_price")
     )
 
-    if item.get("platform_fee") is None:
-        platform_fee = _non_negative_int(
-            config.DEFAULT_PLATFORM_FEE
-        )
-    else:
-        platform_fee = _non_negative_int(
-            item.get("platform_fee")
-        )
+    platform_fee = _get_platform_fee(item, auction_price)
 
     return {
         "item_db_id": int(item["id"]),

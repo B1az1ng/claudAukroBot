@@ -4,6 +4,7 @@ import logging
 import dataclasses
 import math
 import sqlite3
+import statistics
 import random
 import re
 import time
@@ -42,7 +43,10 @@ MIN_PLAUSIBLE_PRICE_RATIO = 0.1
 # has no reason to hard-reject them.
 _TARGET_LISTING_RE = re.compile(
     r"\b(?:"
-    r"iphone|ipad|air\s*pods?|macbook|notebook|laptop|ultrabook|"
+    # Glued / spaced spellings: "MacbookPro", "Mac Book", "iPhone5",
+    # "I phone 13", "ntb" (notebook).
+    r"i\s?phone\d*|ipad\w*|air\s*pods?|mac\s?book\w*|notebook\w*|laptop|"
+    r"ultrabook|ntb|"
     r"acer|aspire|travelmate|extensa|nitro|predator|"
     r"lenovo|thinkpad|thinkbook|legion|loq|ideapad|"
     r"asus|rog|tuf|vivobook|zenbook|expertbook|"
@@ -190,22 +194,54 @@ def _as_non_negative_int(
 CLASSIFIED_PLATFORMS = frozenset({"bazos", "sbazar"})
 
 
+# Aukro "Ochrana kupujících" buyer fee: 5 CZK + 5 % of the price, at most
+# 500 CZK.  Used whenever the fee could not be read from the detail page.
+AUKRO_FEE_FIXED = 5
+AUKRO_FEE_RATE = 0.05
+AUKRO_FEE_CAP = 500
+
+
+def aukro_buyer_fee(price: int) -> int:
+    return min(
+        AUKRO_FEE_CAP,
+        math.ceil(AUKRO_FEE_FIXED + max(0, int(price)) * AUKRO_FEE_RATE),
+    )
+
+
 def _get_platform_fee(
     item: dict[str, Any],
+    price: int | None = None,
 ) -> int:
-    scraped_fee = item.get(
-        "platform_fee"
-    )
+    """The buyer's platform fee.
+
+    ``price``: the price the fee is charged on when it is not the Buy-now
+    price (a current auction bid).  An unknown Aukro fee is estimated with
+    aukro_buyer_fee() instead of counting as 0 (DEFAULT_PLATFORM_FEE).
+    """
+    platform = str(item.get("platform") or "").lower()
+    scraped_fee = item.get("platform_fee")
+
+    if platform == "aukro" and price is not None:
+        # A stored fee was read for the Buy-now price, not for this bid.
+        return max(
+            aukro_buyer_fee(price),
+            _as_non_negative_int(config.DEFAULT_PLATFORM_FEE),
+        )
 
     if scraped_fee is not None:
         return _as_non_negative_int(
             scraped_fee
         )
 
-    # Bazos charges the buyer nothing; DEFAULT_PLATFORM_FEE is the fallback
-    # for an Aukro lot whose fee could not be read.
-    if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS:
+    # Bazos/Sbazar charge the buyer nothing.
+    if platform in CLASSIFIED_PLATFORMS:
         return 0
+
+    if platform == "aukro" and item.get("buy_now_price") is not None:
+        return max(
+            aukro_buyer_fee(int(item["buy_now_price"])),
+            _as_non_negative_int(config.DEFAULT_PLATFORM_FEE),
+        )
 
     return _as_non_negative_int(
         config.DEFAULT_PLATFORM_FEE
@@ -422,7 +458,7 @@ def price_group_is_specific(model_key: str) -> bool:
     return _has_cpu(group) or _has_gpu(group) or _has_model_code(group)
 
 
-_NOT_LAPTOP_TITLE_RE = re.compile(r"\b(?:iphone|ipad|air\s*pods?)\b", re.IGNORECASE)
+_NOT_LAPTOP_TITLE_RE = re.compile(r"\b(?:i\s?phone\d*|ipad\w*|air\s*pods?)\b", re.IGNORECASE)
 
 
 def looks_like_laptop_title(title: str) -> bool:
@@ -866,10 +902,13 @@ def condition_adjusted_reference(
 ) -> ReferencePrice:
     """The reference price for THIS listing.
 
-    * market price and max cost scale with the stated condition (battery,
-      wear, "jako nový"; see condition.py);
-    * on Aukro the max cost is raised to what the relaxed Aukro thresholds
-      allow (platform_thresholds), so safer purchases pass more often.
+    * the market price scales with the stated condition (battery, wear,
+      "jako nový", minor defects; see condition.py);
+    * an automatic max cost is only the thresholds applied to the market
+      price, so it is recomputed for this listing: its condition, the
+      Aukro / laptop thresholds (platform_thresholds) and the current .env;
+    * a max cost you set yourself (/price) scales down with a worse
+      condition but is never raised.
     Neutral text on Bazos/Sbazar changes nothing.
     """
     adjustment = assess_condition(item)
@@ -878,13 +917,15 @@ def condition_adjusted_reference(
 
     if not adjustment.is_neutral:
         market = int(market * adjustment.factor) // 100 * 100
-        max_cost = int(max_cost * adjustment.factor) // 100 * 100
 
-    min_profit, min_roi = platform_thresholds(item, reference.model_key)
-
-    if (min_profit, min_roi) != (int(config.MIN_EXPECTED_PROFIT), float(config.MIN_ROI)):
-        relaxed = _max_cost_for(market, min_profit, min_roi) // 100 * 100
-        max_cost = min(max(max_cost, relaxed), market - 100)
+    if getattr(reference, "source", "manual") == "auto":
+        min_profit, min_roi = platform_thresholds(item, reference.model_key)
+        max_cost = min(
+            _max_cost_for(market, min_profit, min_roi) // 100 * 100,
+            max(0, market - 100),
+        )
+    elif not adjustment.is_neutral:
+        max_cost = min(max_cost, int(max_cost * adjustment.factor) // 100 * 100)
 
     if market == reference.market_price and max_cost == reference.max_total_cost:
         return reference
@@ -968,7 +1009,7 @@ def calculate_fixed_deal(
         # or a broken/locked device whose defect is not in the text.
         "not_suspiciously_cheap": (
             total_cost
-            >= _suspicious_price_ratio() * reference.market_price
+            >= _suspicious_price_ratio(reference.model_key) * reference.market_price
         ),
         # Hard floor that SUSPICIOUS_PRICE_RATIO=0 cannot disable: a 1 CZK
         # "price by agreement" placeholder is never a real purchase price.
@@ -1054,8 +1095,158 @@ def negotiation_prices(
     return offer, max_price
 
 
-def _suspicious_price_ratio() -> float:
-    return float(getattr(config, "SUSPICIOUS_PRICE_RATIO", 0.0) or 0.0)
+# AirPods fakes are everywhere: "AirPods Max" at half the market price is
+# nearly always one.
+AIRPODS_SUSPICIOUS_PRICE_RATIO = 0.6
+
+
+def _suspicious_price_ratio(model_key: str | None = None) -> float:
+    ratio = float(getattr(config, "SUSPICIOUS_PRICE_RATIO", 0.0) or 0.0)
+
+    if ratio > 0 and str(model_key or "").startswith("airpods"):
+        return max(ratio, AIRPODS_SUSPICIOUS_PRICE_RATIO)
+
+    return ratio
+
+
+# ---------------------------------------------------------------------------
+# Soft alerts: "almost a deal" and "candidate without a price"
+# ---------------------------------------------------------------------------
+
+# A haggle of more than this share of the asking price is not "almost".
+MAX_HAGGLE_SHARE = 0.10
+# Second-highest / second-lowest price of the other sellers above this:
+# the "model" mixes generations, no candidate.
+CANDIDATE_MAX_SPREAD = 2.0
+
+
+def haggle_target(
+    item: dict[str, Any],
+    reference: ReferencePrice,
+) -> int | None:
+    """Highest price (rounded down to 100 CZK) at which this listing passes
+    every deal check, when that is below the asking price by at most
+    MAX_HAGGLE_SHARE.  None when it already passes or needs a bigger cut."""
+    asking = item.get("buy_now_price")
+
+    if asking is None:
+        return None
+
+    if calculate_fixed_deal(item, reference).is_interesting:
+        return None
+
+    asking = int(asking)
+    floor = int(asking * (1 - MAX_HAGGLE_SHARE))
+    price = (asking - 1) // 100 * 100
+
+    while price >= floor and price > 0:
+        if calculate_fixed_deal({**item, "buy_now_price": price}, reference).is_interesting:
+            return price
+        price -= 100
+
+    return None
+
+
+def near_miss_alert_price(
+    item: dict[str, Any],
+    analysis: DealAnalysis,
+    reference: ReferencePrice,
+) -> int | None:
+    """Price to haggle to when this offer is worth an "almost a deal"
+    message: a Bazos/Sbazar advert (you can haggle there) that missed only
+    the thresholds (near_miss.is_near_miss) and becomes a deal after a
+    small haggle."""
+    if not getattr(config, "NEAR_MISS_ALERTS", False):
+        return None
+
+    if str(item.get("platform") or "").lower() not in CLASSIFIED_PLATFORMS:
+        return None
+
+    if not near_miss.is_near_miss(analysis, item):
+        return None
+
+    return haggle_target(item, reference)
+
+
+def laptop_candidate(
+    item: dict[str, Any],
+    model_key: str,
+) -> dict[str, int] | None:
+    """A laptop whose model has too little data for a market price
+    (MARKET_MIN_SAMPLES sellers), but is cheap next to what 2+ OTHER sellers
+    ask for the same model: at most CANDIDATE_MAX_RATIO of their median
+    and the laptop minimum profit below it.  For the user to check."""
+    from market_builder import _one_price_per_seller
+    from normalizer import model_group_key
+
+    ratio = float(getattr(config, "CANDIDATE_MAX_RATIO", 0.0) or 0.0)
+    price = item.get("buy_now_price")
+
+    if ratio <= 0 or price is None or not is_laptop_key(model_key):
+        return None
+
+    model = model_group_key(model_key)
+    group = model or price_group_key(model_key)
+
+    if not group:
+        return None
+
+    own_seller = database.sample_seller(
+        item.get("platform"), item.get("seller_id"), item.get("seller_name")
+    )
+    others = [
+        sample
+        for sample in database.get_market_samples(
+            group,
+            days=int(getattr(config, "MARKET_SAMPLE_DAYS", 30)),
+            model_level=bool(model),
+        )
+        if sample.get("item_id") != item.get("item_id")
+        and (own_seller is None or sample.get("seller") != own_seller)
+    ]
+    prices = _one_price_per_seller(others, "ask") + _one_price_per_seller(others, "sold")
+
+    if len(prices) < 2:
+        return None
+
+    ordered = sorted(prices)
+    # Several generations under one "model" (zenbook 14 of 2018 ... 2024):
+    # the median says nothing about this one.
+    if len(ordered) >= 4 and ordered[-2] > CANDIDATE_MAX_SPREAD * ordered[1]:
+        return None
+
+    median = int(statistics.median(prices))
+
+    # A bargain is the cheapest one: with 2-3 sellers far apart (2 640 and
+    # 10 990 CZK) the median means nothing, but "cheaper than everybody
+    # else" still does.
+    if int(price) > ordered[0]:
+        return None
+
+    total_cost = calculate_total_cost(
+        item_price=int(price),
+        shipping_price=_get_shipping_price(item),
+        platform_fee=_get_platform_fee(item),
+    )
+    gain = median - calculate_selling_cost(median) - total_cost
+    min_profit = platform_thresholds(item, model_key)[0]
+
+    if (
+        total_cost > ratio * median
+        or gain < min_profit
+        # Far below everyone else: a broken, locked or fake one.
+        or total_cost < max(_suspicious_price_ratio(), 0.45) * median
+    ):
+        return None
+
+    return {
+        "median": median,
+        "sellers": len(prices),
+        "low": min(prices),
+        "high": max(prices),
+        "total_cost": total_cost,
+        "gain": gain,
+    }
 
 
 def calculate_auction_current_total(
@@ -1080,7 +1271,8 @@ def calculate_auction_current_total(
             item
         ),
         platform_fee=_get_platform_fee(
-            item
+            item,
+            int(auction_price),
         ),
     )
 
@@ -1199,13 +1391,26 @@ def _has_usable_fixed_price(
     if buy_now is None:
         return False
 
-    return int(buy_now) >= min_listing_price(_key_for(item, None))
+    key = _key_for(item, None)
+
+    if key is None and looks_like_laptop_title(str(item.get("title") or "")):
+        # Unrecognised notebook ("Asus K501UX", "Notebook Dell"): the laptop
+        # minimum, not the phone one.
+        laptop = getattr(config, "LAPTOP_MIN_LISTING_PRICE", None)
+        if laptop is not None:
+            return int(buy_now) >= int(laptop)
+
+    return int(buy_now) >= min_listing_price(key)
 
 
 def _auction_still_running(item: dict[str, Any]) -> bool:
     if item.get("listing_mode") not in {"auction", "both"}:
         return False
 
+    return _ends_in_future(item)
+
+
+def _ends_in_future(item: dict[str, Any]) -> bool:
     raw = item.get("ends_at")
 
     if not isinstance(raw, str) or not raw:
@@ -1223,16 +1428,25 @@ def _auction_still_running(item: dict[str, Any]) -> bool:
     return ends > datetime.now(timezone.utc)
 
 
+# An Aukro Buy-now offer with its end still ahead is live unless someone
+# bought it; it just dropped off the newest-first pages the scraper reads.
+AUKRO_LIVE_STALE_HOURS = 7 * 24
+
+
 def _is_stale(item: dict[str, Any]) -> bool:
     """Listing not seen by a scraper for STALE_LISTING_HOURS.
 
     A running auction is never stale: an old lot is simply not on the
     newest-first pages any more, yet it is still live until ends_at.
+    An Aukro offer whose end is ahead gets AUKRO_LIVE_STALE_HOURS.
     """
     if _auction_still_running(item):
         return False
 
     hours = float(getattr(config, "STALE_LISTING_HOURS", 48))
+
+    if str(item.get("platform") or "").lower() == "aukro" and _ends_in_future(item):
+        hours = max(hours, AUKRO_LIVE_STALE_HOURS)
     raw = item.get("last_seen_at")
 
     if not isinstance(raw, str) or not raw:
@@ -1395,6 +1609,9 @@ def process_item(
         db_id,
         classification,
     )
+    # The deal maths (condition.py) reads the minor-defect flags from the
+    # item: without this a new listing was priced as if flawless.
+    item = {**item, "risk_flags": list(classification.risk_flags)}
 
     if classification.decision == "reject":
         database.update_item_status(
@@ -1475,6 +1692,10 @@ def process_item(
             item["title"],
         )
 
+        if laptop_candidate(item, model_key) is not None:
+            database.update_item_status(db_id, "candidate_ready")
+            return
+
         if (
             _unknown_model_should_request_price(
                 item,
@@ -1533,6 +1754,10 @@ def process_item(
             return
 
         near_miss.record_if_near_miss(item, analysis)
+
+        if near_miss_alert_price(item, analysis, reference) is not None:
+            database.update_item_status(db_id, "near_miss_ready")
+            return
 
     # ------------------------------------------------------------------
     # 6. Auction

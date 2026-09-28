@@ -23,6 +23,7 @@ from curl_cffi.requests.exceptions import RequestException
 import config
 import database
 from contracts import ScrapedItem
+from scan_schedule import DeepScanSchedule, deep_pages
 
 
 logger = logging.getLogger(__name__)
@@ -52,8 +53,10 @@ TOP_RE = re.compile(
     r"-\s*TOP\s*-",
 )
 
+# Bazos writes "[27.9. 2026]" (with a space); a kept date line put a false
+# model year into keys ("macbook air 13 2026 i5").
 DATE_RE = re.compile(
-    r"\[\s*\d{1,2}\.\d{1,2}\.\d{4}\s*\]"
+    r"\[\s*\d{1,2}\.\s*\d{1,2}\.\s*\d{4}\s*\]"
 )
 
 
@@ -551,7 +554,9 @@ def _extract_card_seller(
 
         if match:
             name = unquote_plus(match.group("name")).strip() or None
-            return match.group("user"), name
+            user = match.group("user")
+            # Unregistered sellers all have id 0: not one seller.
+            return (user if user.strip("0") else None), name
 
     return None, None
 
@@ -739,6 +744,8 @@ DESCRIPTION_SKIP_PATTERNS = (
         re.IGNORECASE,
     ),
     DATE_RE,
+    # What is left of "- TOP - [date]" once TOP and the date are removed.
+    re.compile(r"^[-–\s]+$"),
     re.compile(
         r"^Smazat\s*/?\s*Upravit\s*/?\s*Topovat$",
         re.IGNORECASE,
@@ -1354,13 +1361,16 @@ def _process_listings(
     client: BazosClient,
     listings: list[CategoryListing],
     consecutive_known: int,
+    *,
+    stop_when_known: bool = True,
 ) -> tuple[int, bool]:
     """Process cards of one result page.
 
     Returns (consecutive_known, stop).  stop=True means
     CONSECUTIVE_KNOWN_LIMIT unchanged adverts were seen in a row, i.e. the
     rest of the results (this and further pages) is already known.
-    The counter is carried over between pages.
+    The counter is carried over between pages.  stop_when_known=False
+    (deep scan) processes every card and never stops.
     """
     for card in listings:
         try:
@@ -1463,7 +1473,8 @@ def _process_listings(
             )
 
             if (
-                consecutive_known
+                stop_when_known
+                and consecutive_known
                 >= CONSECUTIVE_KNOWN_LIMIT
             ):
                 logger.debug(
@@ -1549,17 +1560,40 @@ def next_page_url(
     return _offset_page_url(category_url, page * BAZOS_PAGE_SIZE)
 
 
-# Category URLs already scanned by this process.  The first scan after a
-# (re)start goes deeper (FIRST_RUN_MAX_PAGES) to catch up on adverts that were
-# published while the bot was not running.
-_scanned_categories: set[str] = set()
+# Promoted (TOP) adverts come first, and in a big category the TOP block is
+# longer than MAX_PAGES (pc.bazos.cz/notebook/: ~140 TOP cards = 7 pages).
+# Counting those pages meant that no normal notebook advert was ever read.
+# So pages holding only TOP cards do not count toward the page limit (at
+# most TOP_EXTRA_PAGES of them per scan), and the page where normal adverts
+# start is remembered: later scans begin there and go back to page 1 every
+# TOP_RECHECK_EVERY scans (new TOP adverts) and on deep scans.
+TOP_EXTRA_PAGES = 12
+TOP_RECHECK_EVERY = 10
+
+_deep_scans = DeepScanSchedule()
+_normal_start_page: dict[str, int] = {}
+_scan_counter: dict[str, int] = {}
 
 
 def _max_pages_for(category_url: str) -> int:
-    if category_url in _scanned_categories:
-        return max(1, int(getattr(config, "MAX_PAGES", 1)))
+    return max(1, int(getattr(config, "MAX_PAGES", 1)))
 
-    return max(1, int(getattr(config, "FIRST_RUN_MAX_PAGES", 1)))
+
+def _start_page_for(category_url: str, deep: bool) -> int:
+    count = _scan_counter.get(category_url, 0)
+    _scan_counter[category_url] = count + 1
+
+    if deep or count % TOP_RECHECK_EVERY == 0:
+        return 1
+
+    return _normal_start_page.get(category_url, 1)
+
+
+def _page_url(category_url: str, page: int) -> str:
+    if page <= 1:
+        return category_url
+
+    return _offset_page_url(category_url, (page - 1) * BAZOS_PAGE_SIZE)
 
 
 def _sleep_between_pages() -> None:
@@ -1578,23 +1612,35 @@ def process_category(
     """Scan a category/search URL page by page (newest first).
 
     Stops at the first of:
-      * CONSECUTIVE_KNOWN_LIMIT unchanged adverts in a row (already known);
-      * MAX_PAGES (FIRST_RUN_MAX_PAGES on the first scan after start);
+      * CONSECUTIVE_KNOWN_LIMIT unchanged adverts in a row (already known),
+        except on deep scans (see scan_schedule);
+      * MAX_PAGES pages with normal adverts (FIRST_RUN_MAX_PAGES on the
+        first scan after start, DEEP_RESCAN_PAGES on deep scans); TOP-only
+        pages do not count, up to TOP_EXTRA_PAGES of them;
       * an empty page or a page with no new advert ids (end of results, or
         the site ignored the page parameter - protects against loops);
       * no next-page URL.
     """
-    max_pages = _max_pages_for(category_url)
-    url = category_url
+    first_scan = _deep_scans.is_first(category_url)
+    deep = _deep_scans.start(category_url)
+    max_pages = deep_pages(first_scan) if deep else _max_pages_for(category_url)
+    start_page = _start_page_for(category_url, deep)
+
+    page = start_page
+    url = _page_url(category_url, page)
     consecutive_known = 0
     seen_ids: set[str] = set()
+    counted_pages = 0
+    fetched_pages = 0
+    first_normal_page: int | None = None
 
-    for page in range(1, max_pages + 1):
+    while True:
+        fetched_pages += 1
         logger.info(
-            "Checking Bazos: %s (page %d/%d)",
+            "Checking Bazos: %s (page %d%s)",
             url,
             page,
-            max_pages,
+            ", deep scan" if deep else "",
         )
 
         html = client.get_html(url)
@@ -1611,18 +1657,43 @@ def process_category(
             len(fresh),
         )
 
+        if (
+            page == start_page > 1
+            and not any(card.is_promoted for card in listings)
+        ):
+            # The TOP block got shorter (or the page is past the end):
+            # normal adverts may begin on an earlier page.  Start again
+            # from page 1.
+            logger.info("Bazos TOP block moved on %s, rescanning from page 1", category_url)
+            _normal_start_page.pop(category_url, None)
+            start_page = page = 1
+            url = category_url
+            continue
+
         if not fresh:
             break
 
         seen_ids.update(card.item_id for card in fresh)
+        has_normal = any(not card.is_promoted for card in fresh)
+
+        if has_normal and first_normal_page is None:
+            first_normal_page = page
 
         consecutive_known, stop = _process_listings(
             client,
             fresh,
             consecutive_known,
+            stop_when_known=not deep,
         )
 
-        if stop or page >= max_pages:
+        if has_normal:
+            counted_pages += 1
+
+        if (
+            stop
+            or counted_pages >= max_pages
+            or fetched_pages >= max_pages + TOP_EXTRA_PAGES
+        ):
             break
 
         next_url = next_page_url(html, url, category_url, page)
@@ -1632,8 +1703,10 @@ def process_category(
 
         _sleep_between_pages()
         url = next_url
+        page += 1
 
-    _scanned_categories.add(category_url)
+    if first_normal_page is not None:
+        _normal_start_page[category_url] = first_normal_page
 
 
 def run_once(

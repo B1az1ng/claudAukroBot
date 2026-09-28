@@ -96,7 +96,7 @@ def test_process_search_stores_items(
 ) -> None:
     monkeypatch.setattr(sbazar.config, "FIRST_RUN_MAX_PAGES", 1, raising=False)
     monkeypatch.setattr(sbazar.time, "sleep", lambda _s: None)
-    sbazar._scanned_urls.clear()
+    monkeypatch.setattr(sbazar, "_deep_scans", sbazar.DeepScanSchedule())
 
     class FakeClient:
         def get_html(self, url: str) -> str:

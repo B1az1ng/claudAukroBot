@@ -188,3 +188,28 @@ def _general_thresholds_for_laptops(monkeypatch: pytest.MonkeyPatch) -> None:
         "LAPTOP_MIN_LISTING_PRICE",
     ):
         monkeypatch.setattr(config, name, None, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_scan_schedules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test starts like a fresh scraper process (first scan deep)."""
+    import scraper_aukro
+    import scraper_bazos
+    import scraper_sbazar
+    from scan_schedule import DeepScanSchedule
+
+    for module in (scraper_aukro, scraper_bazos, scraper_sbazar):
+        monkeypatch.setattr(module, "_deep_scans", DeepScanSchedule())
+    monkeypatch.setattr(scraper_bazos, "_normal_start_page", {})
+    monkeypatch.setattr(scraper_bazos, "_scan_counter", {})
+
+
+@pytest.fixture(autouse=True)
+def _soft_alerts_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """"Candidate" / "almost a deal" messages and the sold-price line have
+    dedicated tests; other tests expect the plain deal pipeline."""
+    import config
+
+    monkeypatch.setattr(config, "CANDIDATE_MAX_RATIO", 0.0, raising=False)
+    monkeypatch.setattr(config, "NEAR_MISS_ALERTS", False, raising=False)
+    monkeypatch.setattr(config, "SOLD_PRICE_DISCOUNT", 0.0, raising=False)

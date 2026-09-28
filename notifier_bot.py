@@ -23,13 +23,21 @@ import price_lookup
 from condition import assess_condition
 from normalizer import model_group_key, normalize_model, price_group_key
 from arbitrage_engine import (
+    AUKRO_FEE_CAP,
+    AUKRO_FEE_FIXED,
+    AUKRO_FEE_RATE,
     CLASSIFIED_PLATFORMS,
+    _get_platform_fee,
     _get_shipping_price,
+    aukro_buyer_fee,
     _is_stale,
     assess_liquidity,
     auction_is_viable,
     calculate_fixed_deal,
+    calculate_selling_cost,
     condition_adjusted_reference,
+    laptop_candidate,
+    near_miss_alert_price,
     negotiation_prices,
 )
 
@@ -45,6 +53,8 @@ OUTBOX_BATCH_SIZE = 100
 COMMAND_RETRY_DELAY = 2.0
 
 DEAL_NOTIFICATION_KIND = "deal"
+CANDIDATE_NOTIFICATION_KIND = "candidate"
+NEAR_MISS_NOTIFICATION_KIND = "near_miss"
 REVIEW_NOTIFICATION_KIND = "manual_review"
 AUCTION_NOTIFICATION_KIND = "auction_reminder"
 
@@ -55,9 +65,6 @@ DEAL_REPEAT_MIN_DROP = 0.03
 # Aukro buyer-protection fee (live data 2026-09): 5 CZK + 5 %, max 500 CZK.
 # It is charged on the FINAL price, so the fee stored for a running auction
 # (computed from the current bid) grows with every bid.
-AUKRO_FEE_FIXED = 5
-AUKRO_FEE_RATE = 0.05
-AUKRO_FEE_CAP = 500
 
 # "25000 19000", also tolerated: "25000, 19000", "25000/19000",
 # "25000;19000".  Thousands separators inside a number are NOT supported on
@@ -278,27 +285,11 @@ def _format_seller(
 def _effective_platform_fee(
     item: dict[str, Any],
 ) -> int:
-    value = item.get(
-        "platform_fee"
-    )
-
-    if value is None:
-        # Same rule as arbitrage_engine._get_platform_fee: no fee on Bazos.
-        value = (
-            0
-            if str(item.get("platform") or "").lower() in CLASSIFIED_PLATFORMS
-            else config.DEFAULT_PLATFORM_FEE
-        )
-
+    """Same rule as the engine: no fee on Bazos/Sbazar, an unknown Aukro
+    fee estimated from the Buy-now price."""
     try:
-        return max(
-            0,
-            int(value),
-        )
-    except (
-        TypeError,
-        ValueError,
-    ):
+        return _get_platform_fee(item)
+    except (TypeError, ValueError):
         return 0
 
 
@@ -1419,6 +1410,51 @@ def _condition_text(item: dict[str, Any]) -> str:
     )
 
 
+def _sold_price_text(market_price: int, total_cost: int) -> str:
+    """Profit if the device sells SOLD_PRICE_DISCOUNT below the market
+    estimate (asking prices are higher than real sale prices)."""
+    discount = float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)
+
+    if discount <= 0 or market_price <= 0:
+        return ""
+
+    sale = int(market_price * (1 - discount)) // 100 * 100
+    profit = sale - calculate_selling_cost(sale) - total_cost
+    return (
+        f"Если продать на {round(discount * 100)}% дешевле ({_money(sale)}): "
+        f"прибыль <b>{_money(profit)}</b>\n"
+    )
+
+
+# A listing not seen for this long may be gone: say so in the message.
+SEEN_AGO_WARNING_HOURS = 3
+
+
+def _seen_ago_text(item: dict[str, Any]) -> str:
+    raw = item.get("last_seen_at")
+
+    if not isinstance(raw, str) or not raw:
+        return ""
+
+    try:
+        seen = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+
+    hours = (datetime.now(timezone.utc) - seen).total_seconds() / 3600
+
+    if hours < SEEN_AGO_WARNING_HOURS:
+        return ""
+
+    return (
+        f"👀 На сайте видели {int(hours)} ч назад — проверьте, что "
+        "объявление ещё активно\n"
+    )
+
+
 def _build_deal_message(
     item: dict[str, Any],
     *,
@@ -1495,7 +1531,10 @@ def _build_deal_message(
         "Расчётная прибыль: "
         f"<b>{_money(expected_profit)}</b>\n"
         "ROI: "
-        f"<b>{_percentage(roi)}</b>\n\n"
+        f"<b>{_percentage(roi)}</b>\n"
+        + _sold_price_text(market_price, total_cost)
+        + _seen_ago_text(item)
+        + "\n"
         + (
             "🤝 Торг: предложить "
             f"<b>{_money(negotiation[0])}</b>, "
@@ -1697,6 +1736,203 @@ def process_ready_deals(
                 ),
                 item.get("id"),
             )
+
+    return len(items)
+
+
+# ---------------------------------------------------------------------------
+# B2. "Almost a deal" and "candidate" notifications
+# ---------------------------------------------------------------------------
+
+
+def _platform_name(item: dict[str, Any]) -> str:
+    return str(item.get("platform") or "unknown").strip().capitalize()
+
+
+def _build_near_miss_message(
+    item: dict[str, Any],
+    *,
+    analysis: Any,
+    target_price: int,
+    target_analysis: Any,
+) -> str:
+    asking = int(item["buy_now_price"])
+    cut = 1 - target_price / asking if asking else 0.0
+    model_key = str(item.get("normalized_model") or "")
+    offer = min(target_price, int(asking * 0.9) // 100 * 100)
+
+    return (
+        "🤏 <b>ПОЧТИ СДЕЛКА — нужен торг</b>\n\n"
+        f"<b>{_escape(item.get('title'))}</b>\n\n"
+        f"Площадка: {_escape(_platform_name(item))}\n\n"
+        f"Цена: <b>{_money(asking)}</b> → станет сделкой при "
+        f"<b>{_money(target_price)}</b> (−{_percentage(cut)})\n"
+        f"Итого закупка сейчас: {_money(analysis.total_cost)}\n"
+        f"Оценка рынка: <b>{_money(analysis.market_price)}</b>\n"
+        + (_reference_source_text(model_key) + "\n" if model_key else "")
+        + _condition_text(item)
+        + "\n"
+        f"Прибыль сейчас: {_money(analysis.expected_profit)} "
+        f"(ROI {_percentage(analysis.roi)})\n"
+        f"При цене {_money(target_price)}: "
+        f"<b>{_money(target_analysis.expected_profit)}</b> "
+        f"(ROI {_percentage(target_analysis.roi)})\n"
+        + _sold_price_text(target_analysis.market_price, target_analysis.total_cost)
+        + _seen_ago_text(item)
+        + "\n"
+        + _seller_message_text(item, (offer, target_price))
+        + "Модель:\n"
+        f"{_escape(model_key)}\n\n"
+        "Продавец:\n"
+        f"{_format_seller(item)}\n\n"
+        "Риски:\n"
+        f"{_format_risks(item.get('risk_flags'))}"
+    )
+
+
+def _process_near_miss(
+    bot: telebot.TeleBot,
+    item: dict[str, Any],
+) -> None:
+    db_id = int(item["id"])
+    model_key = item.get("normalized_model")
+
+    if _is_stale(item) or not model_key or item.get("buy_now_price") is None:
+        database.update_item_status(db_id, "ignored")
+        return
+
+    reference = database.get_reference_price(model_key)
+
+    if reference is None:
+        database.update_item_status(db_id, "new")
+        return
+
+    analysis = calculate_fixed_deal(item, reference)
+
+    if analysis.is_interesting:
+        database.update_item_status(db_id, "ready_to_notify")
+        return
+
+    target = near_miss_alert_price(item, analysis, reference)
+
+    if target is None:
+        database.update_item_status(db_id, "ignored")
+        return
+
+    dedupe_key = f"near_miss:{item['buy_now_price']}"
+
+    if database.was_notification_sent(db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key):
+        database.update_item_status(db_id, "near_miss_notified")
+        return
+
+    text = _build_near_miss_message(
+        item,
+        analysis=analysis,
+        target_price=target,
+        target_analysis=calculate_fixed_deal(
+            {**item, "buy_now_price": target}, reference
+        ),
+    )
+    sent_message = _send_html(bot, text, item=item)
+    database.record_notification(
+        db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
+    )
+    database.update_item_status(db_id, "near_miss_notified")
+
+
+def process_near_misses(bot: telebot.TeleBot) -> int:
+    items = database.get_items_by_status("near_miss_ready")
+
+    for item in items:
+        try:
+            _process_near_miss(bot, item)
+        except Exception:
+            # Status stays near_miss_ready: retried next cycle.
+            logger.exception("Failed near-miss notification for db_id=%r", item.get("id"))
+
+    return len(items)
+
+
+def _build_candidate_message(
+    item: dict[str, Any],
+    candidate: dict[str, int],
+) -> str:
+    from market_builder import compute_max_total_cost
+
+    model_key = str(item.get("normalized_model") or "")
+    model = model_group_key(model_key) or price_group_key(model_key) or model_key
+
+    return (
+        "🔎 <b>КАНДИДАТ — мало данных о цене</b>\n\n"
+        f"<b>{_escape(item.get('title'))}</b>\n\n"
+        f"Площадка: {_escape(_platform_name(item))}\n\n"
+        f"Цена: <b>{_money(item.get('buy_now_price'))}</b> "
+        f"(итого закупка {_money(candidate['total_cost'])})\n"
+        f"Другие продавцы этой модели ({candidate['sellers']}): "
+        f"{_money(candidate['low'])}–{_money(candidate['high'])}, "
+        f"медиана <b>{_money(candidate['median'])}</b>\n"
+        f"Возможная прибыль: ~<b>{_money(candidate['gain'])}</b>\n"
+        "⚠️ Рыночная цена не подтверждена (меньше "
+        f"{int(getattr(config, 'MARKET_MIN_SAMPLES', 5))} продавцов) — сверьте "
+        "конфигурацию и цены сами.\n"
+        + _seen_ago_text(item)
+        + "\n"
+        + _seller_message_text(item, None)
+        + "Модель:\n"
+        f"{_escape(model_key)}\n\n"
+        "Если цена верная, задайте её:\n"
+        f"<code>/price {_escape(model)} {candidate['median'] // 100 * 100} "
+        f"{max(0, compute_max_total_cost(candidate['median'] // 100 * 100, model))}</code>\n\n"
+        "Продавец:\n"
+        f"{_format_seller(item)}\n\n"
+        "Риски:\n"
+        f"{_format_risks(item.get('risk_flags'))}"
+    )
+
+
+def _process_candidate(
+    bot: telebot.TeleBot,
+    item: dict[str, Any],
+) -> None:
+    db_id = int(item["id"])
+    model_key = item.get("normalized_model")
+
+    if _is_stale(item) or not model_key or item.get("buy_now_price") is None:
+        database.update_item_status(db_id, "ignored")
+        return
+
+    # A price appeared meanwhile: a regular analysis instead.
+    if database.get_reference_price(model_key) is not None:
+        database.update_item_status(db_id, "new")
+        return
+
+    candidate = laptop_candidate(item, model_key)
+
+    if candidate is None:
+        database.update_item_status(db_id, "ignored")
+        return
+
+    dedupe_key = f"candidate:{item['buy_now_price']}"
+
+    if database.was_notification_sent(db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key):
+        database.update_item_status(db_id, "candidate_notified")
+        return
+
+    sent_message = _send_html(bot, _build_candidate_message(item, candidate), item=item)
+    database.record_notification(
+        db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
+    )
+    database.update_item_status(db_id, "candidate_notified")
+
+
+def process_candidates(bot: telebot.TeleBot) -> int:
+    items = database.get_items_by_status("candidate_ready")
+
+    for item in items:
+        try:
+            _process_candidate(bot, item)
+        except Exception:
+            logger.exception("Failed candidate notification for db_id=%r", item.get("id"))
 
     return len(items)
 
@@ -1933,7 +2169,7 @@ def _auction_current_total(
     return (
         int(auction_price)
         + _shipping_price(item)
-        + _effective_platform_fee(item)
+        + _get_platform_fee(item, int(auction_price))
     )
 
 
@@ -1997,10 +2233,7 @@ def _auction_threshold_is_stale(
 
 
 def _aukro_fee(price: int) -> int:
-    return min(
-        AUKRO_FEE_CAP,
-        math.ceil(AUKRO_FEE_FIXED + price * AUKRO_FEE_RATE),
-    )
+    return aukro_buyer_fee(price)
 
 
 def _max_bid(
@@ -2009,17 +2242,13 @@ def _max_bid(
 ) -> int:
     """Highest bid whose total (bid + shipping + fee) fits max_total_cost."""
     budget = max_total_cost - _shipping_price(item)
-    fee = _effective_platform_fee(item)
 
-    charges_growing_fee = (
-        str(item.get("platform") or "").lower() == "aukro"
-        and item.get("platform_fee") is not None
-    )
+    # On Aukro the fee grows with the winning bid (a stored fee was read for
+    # the Buy-now price or an earlier bid, so it is not a floor).
+    if str(item.get("platform") or "").lower() != "aukro":
+        return max(0, budget - _effective_platform_fee(item))
 
-    if not charges_growing_fee:
-        return max(0, budget - fee)
-
-    # The fee at the winning bid, never less than the fee already known.
+    # The fee at the winning bid.
     bid = math.floor(
         (budget - AUKRO_FEE_FIXED) / (1 + AUKRO_FEE_RATE)
     )
@@ -2027,9 +2256,7 @@ def _max_bid(
     if _aukro_fee(bid) >= AUKRO_FEE_CAP:
         bid = budget - AUKRO_FEE_CAP
 
-    bid = min(bid, budget - fee)
-
-    while bid > 0 and bid + max(fee, _aukro_fee(bid)) > budget:
+    while bid > 0 and bid + _aukro_fee(bid) > budget:
         bid -= 1
 
     return max(0, bid)
@@ -2609,6 +2836,9 @@ def run_worker_cycle(
     process_ready_deals(
         bot
     )
+
+    process_near_misses(bot)
+    process_candidates(bot)
 
     process_manual_reviews(
         bot

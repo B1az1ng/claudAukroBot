@@ -12,6 +12,7 @@ REFERENCE = ReferencePrice(
     display_name="iPhone 13 128GB",
     market_price=12_000,
     max_total_cost=9_000,  # computed for profit 3000 / ROI 15 %
+    source="auto",
 )
 
 
@@ -56,7 +57,7 @@ def test_aukro_raises_auction_limit() -> None:
     auction = {
         **item("aukro", 0),
         "buy_now_price": None,
-        "auction_price": 9_500,
+        "auction_price": 9_000,  # + fee 455 = 9 455: above 9 000, below 9 700
         "ends_at": "2030-01-01T12:00:00+00:00",
     }
     assert engine.auction_is_viable(auction, REFERENCE)
@@ -76,3 +77,11 @@ def test_deal_message_marks_aukro() -> None:
     aukro = notifier_bot._build_deal_message({"id": 1, "title": "x", "platform": "aukro", "buy_now_price": 9_500}, **kwargs)
     bazos = notifier_bot._build_deal_message({"id": 1, "title": "x", "platform": "bazos", "buy_now_price": 9_500}, **kwargs)
     assert "🛡" in aukro and "🛡" not in bazos
+
+
+def test_manual_max_cost_is_not_raised_on_aukro() -> None:
+    import dataclasses
+
+    manual = dataclasses.replace(REFERENCE, source="manual")
+    assert engine.condition_adjusted_reference(item("aukro", 1), manual) is manual
+    assert not engine.calculate_fixed_deal(item("aukro", 9_500), manual).is_interesting

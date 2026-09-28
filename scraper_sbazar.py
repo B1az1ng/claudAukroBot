@@ -26,6 +26,7 @@ from urllib.parse import urljoin
 import config
 import database
 from contracts import ScrapedItem
+from scan_schedule import DeepScanSchedule, deep_pages
 from scraper_bazos import (
     CONSECUTIVE_KNOWN_LIMIT,
     BazosClient,
@@ -314,6 +315,8 @@ def _process_listings(
     client: SbazarClient,
     listings: list[SbazarListing],
     consecutive_known: int,
+    *,
+    stop_when_known: bool = True,
 ) -> tuple[int, bool]:
     # Detail pages are fetched with a pause each: the first scan of a page
     # takes minutes, so report progress instead of looking frozen.
@@ -352,7 +355,7 @@ def _process_listings(
                 ),
             )
 
-            if consecutive_known >= CONSECUTIVE_KNOWN_LIMIT:
+            if stop_when_known and consecutive_known >= CONSECUTIVE_KNOWN_LIMIT:
                 return consecutive_known, True
 
         except SiteBlockedError:
@@ -364,26 +367,26 @@ def _process_listings(
     return consecutive_known, False
 
 
-_scanned_urls: set[str] = set()
+_deep_scans = DeepScanSchedule()
 
 
 def process_search(client: SbazarClient, search_url: str) -> None:
     """Scan a search URL page by page (newest first); same stop rules as
-    the Bazos scraper."""
-    max_pages = max(
-        1,
-        int(
-            config.MAX_PAGES
-            if search_url in _scanned_urls
-            else config.FIRST_RUN_MAX_PAGES
-        ),
+    the Bazos scraper, including deep scans (scan_schedule)."""
+    first_scan = _deep_scans.is_first(search_url)
+    deep = _deep_scans.start(search_url)
+    max_pages = (
+        deep_pages(first_scan) if deep else max(1, int(config.MAX_PAGES))
     )
     url = search_url
     consecutive_known = 0
     seen_ids: set[str] = set()
 
     for page in range(1, max_pages + 1):
-        logger.info("Checking Sbazar: %s (page %d/%d)", url, page, max_pages)
+        logger.info(
+            "Checking Sbazar: %s (page %d/%d%s)",
+            url, page, max_pages, ", deep scan" if deep else "",
+        )
         page_html = client.get_html(url)
         listings = parse_search_page(page_html)
         fresh = [item for item in listings if item.item_id not in seen_ids]
@@ -395,7 +398,9 @@ def process_search(client: SbazarClient, search_url: str) -> None:
             break
 
         seen_ids.update(item.item_id for item in fresh)
-        consecutive_known, stop = _process_listings(client, fresh, consecutive_known)
+        consecutive_known, stop = _process_listings(
+            client, fresh, consecutive_known, stop_when_known=not deep
+        )
 
         if stop or page >= max_pages:
             break
@@ -407,8 +412,6 @@ def process_search(client: SbazarClient, search_url: str) -> None:
 
         time.sleep(random.uniform(config.PAGE_REQUEST_DELAY_MIN, config.PAGE_REQUEST_DELAY_MAX))
         url = next_url
-
-    _scanned_urls.add(search_url)
 
 
 def run_once(client: SbazarClient) -> None:

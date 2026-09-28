@@ -15,6 +15,12 @@ ItemStatus = Literal[
     "auction_watch",
     "ready_to_notify",
     "deal_notified",
+    # A laptop without enough price data, cheap next to other sellers.
+    "candidate_ready",
+    "candidate_notified",
+    # Misses only the thresholds; a deal after a small haggle.
+    "near_miss_ready",
+    "near_miss_notified",
 ]
 
 ListingMode = Literal[
@@ -206,6 +212,9 @@ class ReferencePrice:
     display_name: str
     market_price: int
     max_total_cost: int
+    # "auto" (market_builder), "manual" (/price) or "seed".  A max cost you
+    # set yourself is never raised by the engine.
+    source: str = "manual"
 
     def __post_init__(self) -> None:
         _validate_non_empty_string(

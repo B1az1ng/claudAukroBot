@@ -508,7 +508,17 @@ def test_fallback_platform_fee(
         )
     )
 
-    assert result.total_cost == 18_350
+    # An unknown Aukro fee is estimated (5 CZK + 5 %, at most 500), not 0 /
+    # DEFAULT_PLATFORM_FEE.
+    assert result.total_cost == 18_000 + 100 + 500
+
+    small = make_item(buy_now_price=3_000, shipping_price=100, platform_fee=None)
+    assert arbitrage_engine.calculate_fixed_deal(small, make_reference()).total_cost == (
+        3_000 + 100 + 250  # 5 + 150 = 155 < DEFAULT_PLATFORM_FEE 250
+    )
+
+    other = {**item, "platform": "other"}
+    assert arbitrage_engine.calculate_fixed_deal(other, make_reference()).total_cost == 18_350
 
 
 def test_scraped_platform_fee_beats_default(
@@ -579,7 +589,8 @@ def test_auction_current_total() -> None:
         arbitrage_engine.calculate_auction_current_total(
             item
         )
-        == 15_300
+        # The fee is charged on the current bid: 5 + 5 % of 15 000 -> cap 500.
+        == 15_600
     )
 
 

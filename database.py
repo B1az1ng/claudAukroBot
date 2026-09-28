@@ -677,6 +677,23 @@ def load_manual_prices(
     return inserted
 
 
+def _ends_later(old: Any, new: Any, *, hours: float = 1.0) -> bool:
+    """True when the end time moved at least ``hours`` into the future."""
+    if not isinstance(old, str) or not isinstance(new, str):
+        return False
+
+    try:
+        old_at = datetime.fromisoformat(old)
+        new_at = datetime.fromisoformat(new)
+    except ValueError:
+        return False
+
+    if (old_at.tzinfo is None) != (new_at.tzinfo is None):
+        return False
+
+    return new_at - old_at >= timedelta(hours=hours)
+
+
 def upsert_scraped_item(
     item: ScrapedItem,
 ) -> dict[str, int | bool]:
@@ -931,6 +948,13 @@ def upsert_scraped_item(
         ):
             new_status = "new"
 
+        # Aukro relists an offer under the same id with a later end: it is
+        # live again, so a listing ignored as "not seen for long" returns.
+        relisted = _ends_later(existing["ends_at"], ends_at)
+
+        if relisted and new_status == "ignored":
+            new_status = "new"
+
         analysis_input_changed = (
             fixed_price_changed
             or auction_price_changed
@@ -1069,6 +1093,7 @@ def upsert_scraped_item(
             "fixed_price_changed": fixed_price_changed,
             "fixed_price_decreased": fixed_price_decreased,
             "auction_price_changed": auction_price_changed,
+            "relisted": relisted,
         }
 
 
@@ -1386,6 +1411,7 @@ def get_reference_price(
         display_name=row["display_name"],
         market_price=row["market_price"],
         max_total_cost=row["max_total_cost"],
+        source=str(row["source"] or "manual"),
     )
 
 
@@ -1484,7 +1510,10 @@ def add_manual_price(
                   AND status IN (
                       'waiting_manual_price',
                       'manual_price_requested',
-                      'ignored'
+                      'ignored',
+                      'candidate_ready',
+                      'candidate_notified',
+                      'near_miss_notified'
                   )
                 """,
                 (_group_like_prefix(key),),
@@ -2377,7 +2406,7 @@ def get_market_samples(
     model_level=True: group_key is a laptop MODEL (normalizer.
     model_group_key) and every configuration of it counts.
     """
-    from listing_classifier import looks_like_new_item
+    from listing_classifier import is_bundle_title, looks_like_new_item
     from normalizer import model_group_key, price_group_key
 
     key_of = model_group_key if model_level else price_group_key
@@ -2393,7 +2422,7 @@ def get_market_samples(
         if model_level:
             observation_rows = conn.execute(
                 """
-                SELECT platform, item_id, kind, price, seller, model_key
+                SELECT platform, item_id, kind, price, seller, model_key, title
                 FROM market_observations
                 WHERE group_key LIKE ?
                   AND observed_at >= ?
@@ -2403,7 +2432,7 @@ def get_market_samples(
         else:
             observation_rows = conn.execute(
                 """
-                SELECT platform, item_id, kind, price, seller, model_key
+                SELECT platform, item_id, kind, price, seller, model_key, title
                 FROM market_observations
                 WHERE group_key = ?
                   AND observed_at >= ?
@@ -2414,7 +2443,13 @@ def get_market_samples(
         for row in observation_rows:
             if model_level and key_of(row["model_key"]) != group_key:
                 continue
+            if is_bundle_title(str(row["title"] or "")):
+                continue
             sample = dict(row)
+            # Stored before the fix: every unregistered Bazos seller was
+            # "bazos:id:0", i.e. one seller.
+            if str(sample.get("seller") or "").endswith(":id:0"):
+                sample["seller"] = None
             sample.pop("model_key", None)
             samples[(row["platform"], row["item_id"], row["kind"])] = sample
 
@@ -2443,15 +2478,12 @@ def get_market_samples(
         if looks_like_new_item(str(row["title"] or ""), row["condition"]):
             continue
 
+        # "iPad Pro + Magic Keyboard + Pencil" is not the iPad's price.
+        if is_bundle_title(str(row["title"] or "")):
+            continue
+
         key = (row["platform"], row["item_id"], "ask")
-        # Same identity as market_builder observations ("bazos:id:<id>"),
-        # otherwise one dealer counted as two sellers.
-        if row["seller_id"]:
-            seller = f"{row['platform']}:id:{row['seller_id']}"
-        elif row["seller_name"]:
-            seller = f"{row['platform']}:name:{row['seller_name'].casefold()}"
-        else:
-            seller = None
+        seller = sample_seller(row["platform"], row["seller_id"], row["seller_name"])
 
         if key in samples:
             if not samples[key].get("seller") and seller:
@@ -2464,9 +2496,23 @@ def get_market_samples(
             "kind": "ask",
             "price": int(row["buy_now_price"]),
             "seller": seller,
+            "title": row["title"],
         }
 
     return list(samples.values())
+
+
+def sample_seller(platform: Any, seller_id: Any, seller_name: Any) -> str | None:
+    """Seller identity of a price sample.  Same form as market_builder
+    observations ("bazos:id:<id>"), otherwise one dealer counted as two
+    sellers; Bazos id 0 = unregistered seller, identified by name."""
+    if seller_id and str(seller_id).strip("0"):
+        return f"{platform}:id:{seller_id}"
+
+    if seller_name:
+        return f"{platform}:name:{str(seller_name).casefold()}"
+
+    return None
 
 
 def get_observations_for_rekey() -> list[dict[str, Any]]:
@@ -2476,6 +2522,7 @@ def get_observations_for_rekey() -> list[dict[str, Any]]:
             SELECT id, kind, title, snippet, price, condition, model_key,
                    group_key
             FROM market_observations
+            WHERE platform != 'own'
             """
         ).fetchall()
 
@@ -2651,7 +2698,7 @@ def upsert_auto_price(
         ).isoformat()
 
         candidates = conn.execute(
-            """
+            f"""
             SELECT id, normalized_model
             FROM scraped_items
             WHERE normalized_model IS NOT NULL
@@ -2659,11 +2706,14 @@ def upsert_auto_price(
               AND status IN (
                   'waiting_manual_price',
                   'manual_price_requested',
-                  'ignored'
+                  'ignored',
+                  'candidate_ready',
+                  'candidate_notified',
+                  'near_miss_notified'
               )
-              AND last_seen_at >= ?
+              AND {_STILL_LIVE_SQL}
             """,
-            (_group_like_prefix(group_key), since),
+            (_group_like_prefix(group_key), since, _now_iso()),
         ).fetchall()
 
         # A laptop MODEL price (see normalizer.model_group_key) re-opens
@@ -3167,20 +3217,31 @@ def reset_market_query_times() -> int:
         return conn.execute("UPDATE market_queries SET last_run_at = NULL").rowcount
 
 
+# Seen recently, or an Aukro offer whose end is still ahead (it is live, it
+# only dropped off the newest-first pages).  Parameters: since, now.
+_STILL_LIVE_SQL = (
+    "(last_seen_at >= ? OR (platform = 'aukro' AND ends_at >= ?))"
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def get_unkeyed_recent_items(*, days: float) -> list[dict[str, Any]]:
     """Recently seen listings the normalizer could not read (ignored)."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
 
     with _connect() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, title, description, condition
             FROM scraped_items
             WHERE normalized_model IS NULL
               AND status = 'ignored'
-              AND last_seen_at >= ?
+              AND {_STILL_LIVE_SQL}
             """,
-            (since,),
+            (since, _now_iso()),
         ).fetchall()
 
     return [dict(row) for row in rows]
@@ -3213,8 +3274,8 @@ def reopen_ignored_items(ids: list[int], *, days: float) -> int:
         for db_id in ids:
             changed += conn.execute(
                 "UPDATE scraped_items SET status = 'new' "
-                "WHERE id = ? AND status = 'ignored' AND last_seen_at >= ?",
-                (db_id, since),
+                f"WHERE id = ? AND status = 'ignored' AND {_STILL_LIVE_SQL}",
+                (db_id, since, _now_iso()),
             ).rowcount
 
     return changed

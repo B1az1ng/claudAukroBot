@@ -33,6 +33,7 @@ import random
 import re
 import statistics
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -51,7 +52,7 @@ from arbitrage_engine import (
     platform_thresholds,
     price_group_is_specific,
 )
-from listing_classifier import classify_listing, looks_like_new_item
+from listing_classifier import classify_listing, is_bundle_title, looks_like_new_item
 from normalizer import model_group_key, normalize_model, price_group_key
 
 
@@ -127,6 +128,20 @@ DEFAULT_QUERIES: tuple[str, ...] = (
     "asus vivobook s14", "asus vivobook 16x", "asus tuf f15", "asus rog flow",
     "hp zbook", "hp probook 450 g8", "hp 250 g8", "hp pavilion 15", "hp envy x360",
     "msi gf63", "gigabyte aorus", "microsoft surface laptop",
+    # Frequent in the listings but never searched: Intel MacBooks, older
+    # iPads, business models sold by dealers, RTX 50xx gaming laptops.
+    "macbook air 2015", "macbook air 2017", "macbook air 2018",
+    "macbook air 2019", "macbook air 2020", "macbook pro 13 2016",
+    "macbook pro 13 2017", "macbook pro 13 2018", "macbook pro 13 2019",
+    "macbook pro 13 2020", "macbook pro 15 2017", "macbook pro 15 2018",
+    "macbook pro 15 2019", "macbook pro m4 pro", "macbook air 15",
+    "ipad 6", "ipad 7", "ipad 8", "ipad air 3", "ipad air 13", "ipad pro 11 m5",
+    "iphone se 2020", "iphone 13 128gb", "iphone 14 128gb",
+    "dell latitude 5520", "dell latitude 3420", "dell latitude 7490",
+    "dell latitude 5490", "dell precision", "hp elitebook 830",
+    "hp elitebook 840 g5", "hp elitebook 840 g6", "lenovo thinkpad l14",
+    "lenovo thinkpad x13", "lenovo thinkpad t470", "lenovo thinkpad x280",
+    "lenovo thinkpad t15", "notebook rtx 5060", "notebook rtx 5070",
 )
 
 BAZOS_SEARCH_URL = (
@@ -213,7 +228,7 @@ def observation_from_listing(
     if not title:
         return None
 
-    if _is_new_item(title, condition):
+    if _is_new_item(title, condition) or is_bundle_title(title):
         return None
 
     if classify_listing(title, description, condition).decision != "accept":
@@ -282,6 +297,23 @@ def compute_max_total_cost(market_price: int, group_key: str | None = None) -> i
     return _round_down(min(by_profit, by_roi))
 
 
+def _title_fingerprint(title: Any) -> str | None:
+    """Folded title, or None when too short to identify one advert."""
+    if not isinstance(title, str):
+        return None
+
+    folded = unicodedata.normalize("NFKD", title.casefold())
+    folded = "".join(char for char in folded if not unicodedata.combining(char))
+    folded = re.sub(r"[^a-z0-9]+", " ", folded).strip()
+    return folded if len(folded) >= DUPLICATE_TITLE_MIN_LENGTH else None
+
+
+# One advert copied to several Bazos accounts, or to Bazos and Sbazar, or a
+# dealer's run of identical auctions: same title and a price within 2 %.
+DUPLICATE_TITLE_MIN_LENGTH = 20
+DUPLICATE_PRICE_TOLERANCE = 0.02
+
+
 def _one_price_per_seller(
     samples: Iterable[dict[str, Any]],
     kind: str,
@@ -290,11 +322,15 @@ def _one_price_per_seller(
 
     Live data 2026-09: one Aukro shop listed "iPhone 13 mini 512GB" five
     times at 18 999 CZK, which alone produced a (wrong) automatic price.
-    Samples of the same seller are merged into their median; samples with
-    an unknown seller stay separate.
+    Samples of the same seller are merged into their median.  Samples
+    with an unknown seller stay separate, except that the same advert
+    (title and price within DUPLICATE_PRICE_TOLERANCE) counts once whoever
+    posted it: 4 Bazos accounts with one "iPhone 11 Pro Max ... BATERIE
+    100% TOP" advert, 10 identical auctions of one dealer.
     """
     by_seller: dict[str, list[int]] = {}
-    anonymous: list[int] = []
+    seller_titles: dict[str, set[str]] = {}
+    units: list[tuple[int, set[str]]] = []
 
     for sample in samples:
         if sample.get("kind") != kind:
@@ -302,15 +338,33 @@ def _one_price_per_seller(
 
         price = int(sample["price"])
         seller = sample.get("seller")
+        fingerprint = _title_fingerprint(sample.get("title"))
 
         if seller:
             by_seller.setdefault(str(seller), []).append(price)
+            if fingerprint:
+                seller_titles.setdefault(str(seller), set()).add(fingerprint)
         else:
-            anonymous.append(price)
+            units.append((price, {fingerprint} if fingerprint else set()))
 
-    return anonymous + [
-        int(statistics.median(prices)) for prices in by_seller.values()
+    units += [
+        (int(statistics.median(prices)), seller_titles.get(seller, set()))
+        for seller, prices in by_seller.items()
     ]
+
+    kept: list[tuple[int, set[str]]] = []
+
+    for price, titles in units:
+        duplicate = titles and any(
+            titles & kept_titles
+            and abs(price - kept_price)
+            <= DUPLICATE_PRICE_TOLERANCE * max(price, kept_price)
+            for kept_price, kept_titles in kept
+        )
+        if not duplicate:
+            kept.append((price, titles))
+
+    return [price for price, _ in kept]
 
 
 # Model-level laptop prices pool different CPUs/RAM: a lower percentile of
@@ -451,19 +505,37 @@ def model_keys_to_refresh(keys: Iterable[str]) -> set[str]:
 
 
 def refresh_model_prices() -> int:
-    """Re-evaluate every laptop MODEL price from recent data (DB only)."""
-    kept = 0
+    """Re-evaluate every laptop MODEL price from recent data (DB only).
 
-    for model_key in sorted(
-        model_keys_to_refresh(
-            database.get_recent_model_keys(days=config.MARKET_SAMPLE_DAYS)
-        )
-    ):
+    Also re-evaluates the fine groups of recently scraped listings: groups
+    no market query covers ("ipad 7 32gb" with 10 sellers) were never
+    priced.
+    """
+    kept = 0
+    recent = database.get_recent_model_keys(days=config.MARKET_SAMPLE_DAYS)
+    models = model_keys_to_refresh(recent)
+
+    for model_key in sorted(models):
         try:
             if refresh_model_price(model_key) is not None:
                 kept += 1
         except Exception:
             logger.exception("Model price estimate failed for %s", model_key)
+
+    fine_groups = {
+        group
+        for group in (price_group_key(key) for key in recent)
+        if group
+        and group not in models
+        and price_group_is_specific(group)
+    }
+
+    for group_key in sorted(fine_groups):
+        try:
+            if refresh_group_price(group_key) is not None:
+                kept += 1
+        except Exception:
+            logger.exception("Price estimate failed for %s", group_key)
 
     return kept
 
@@ -522,7 +594,11 @@ def collect_bazos(client: Any, query: str) -> set[str]:
                 seller=(
                     f"bazos:id:{card.seller_id}"
                     if getattr(card, "seller_id", None)
-                    else None
+                    else (
+                        f"bazos:name:{card.seller_name.casefold()}"
+                        if getattr(card, "seller_name", None)
+                        else None
+                    )
                 ),
                 snippet=snippet,
             )
@@ -746,9 +822,18 @@ def run_query(
         _sleep()
 
     updated = 0
-    for group_key in sorted(groups | model_keys_to_refresh(groups)):
+    # Laptop MODEL keys go to refresh_model_price: as fine groups
+    # ("dell latitude e5470") they found only exact-key samples and deleted
+    # the model price that the hourly refresh then created again.
+    models = model_keys_to_refresh(groups)
+    for group_key in sorted(groups | models):
         try:
-            if refresh_group_price(group_key) is not None:
+            refresh = (
+                refresh_model_price
+                if group_key in models and group_key not in groups
+                else refresh_group_price
+            )
+            if refresh(group_key) is not None:
                 updated += 1
         except Exception:
             logger.exception("Price estimate failed for %s", group_key)

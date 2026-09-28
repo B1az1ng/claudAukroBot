@@ -142,13 +142,17 @@ def test_current_total() -> None:
         platform_fee=200,
     )
 
+    # The Aukro fee is charged on the current bid (5 + 5 %, at most 500),
+    # not the stored one (read for another price).
     assert (
         auction_watcher
         .calculate_current_total(
             item
         )
-        == 15_300
+        == 15_600
     )
+    cheap = make_item(auction_price=2_000, shipping_price=100, platform_fee=None)
+    assert auction_watcher.calculate_current_total(cheap) == 2_000 + 100 + 105
 
 
 def test_default_platform_fee(
@@ -161,17 +165,18 @@ def test_default_platform_fee(
     )
 
     item = make_item(
-        auction_price=15_000,
+        auction_price=2_000,
         shipping_price=100,
         platform_fee=None,
     )
 
+    # DEFAULT_PLATFORM_FEE is a floor for the estimated Aukro fee (105).
     assert (
         auction_watcher
         .calculate_current_total(
             item
         )
-        == 15_350
+        == 2_350
     )
 
 

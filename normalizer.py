@@ -175,8 +175,13 @@ def _remove_phrase(
     return re.sub(pattern, " ", text)
 
 
+# "[27.9. 2026]" (Bazos advert date), "koupeno 12.5.2021": a date's year is
+# not the model year.
+_DATE_RE = re.compile(r"\[?\b\d{1,2}\.\s*\d{1,2}\.\s*(?:19|20)\d{2}\b\]?")
+
+
 def _prepare_model_text(title: str) -> str:
-    text = _ascii_normalized(title)
+    text = _ascii_normalized(_DATE_RE.sub(" ", title))
 
     for phrase in MARKETING_PHRASES:
         text = _remove_phrase(text, phrase)

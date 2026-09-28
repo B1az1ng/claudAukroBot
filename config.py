@@ -250,6 +250,23 @@ class Settings:
     market_sbazar_enabled: bool = True
     # Each service also writes logs/<service>.log (rotated, 5 MB x 3).
     log_to_file: bool = True
+    # Every DEEP_RESCAN_MINUTES each search URL is read DEEP_RESCAN_PAGES
+    # deep without the "8 known in a row" stop: catches price cuts further
+    # down the list and new adverts hidden below relisted/bumped ones.
+    # 0 minutes disables it.
+    deep_rescan_minutes: float = 60.0
+    deep_rescan_pages: int = 5
+    # "Candidate" messages: a laptop without enough price data whose price
+    # is at most this share of what other sellers ask for the same model
+    # (needs 2+ other sellers).  0 disables them.
+    candidate_max_ratio: float = 0.75
+    # "Almost a deal" messages for offers that miss only the thresholds
+    # (see NEAR_MISS_RATIO), with the price that would make them a deal.
+    near_miss_alerts: bool = True
+    # Asking prices are higher than what things really sell for; the deal
+    # message also shows the profit at a price this much lower (0 = off).
+    # Information only, deals are not filtered by it.
+    sold_price_discount: float = 0.12
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -399,6 +416,18 @@ class Settings:
 
         if self.scraper_silence_minutes < 0:
             raise ConfigError("SCRAPER_SILENCE_MINUTES cannot be negative")
+
+        if self.deep_rescan_minutes < 0:
+            raise ConfigError("DEEP_RESCAN_MINUTES cannot be negative")
+
+        if not 1 <= self.deep_rescan_pages <= 20:
+            raise ConfigError("DEEP_RESCAN_PAGES must be between 1 and 20")
+
+        if not 0 <= self.candidate_max_ratio < 1:
+            raise ConfigError("CANDIDATE_MAX_RATIO must be >= 0 and < 1")
+
+        if not 0 <= self.sold_price_discount < 0.5:
+            raise ConfigError("SOLD_PRICE_DISCOUNT must be >= 0 and < 0.5")
 
         if not -1 <= self.daily_summary_hour <= 23:
             raise ConfigError("DAILY_SUMMARY_HOUR must be -1 (off) or 0-23")
@@ -558,7 +587,7 @@ def load_settings() -> Settings:
         ),
         min_listing_price=parse_int(
             os.getenv("MIN_LISTING_PRICE"),
-            10_000,
+            5_000,
             name="MIN_LISTING_PRICE",
         ),
         min_expected_profit=parse_int(
@@ -752,6 +781,19 @@ def load_settings() -> Settings:
             os.getenv("MARKET_SBAZAR_ENABLED"), True
         ),
         log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True),
+        deep_rescan_minutes=parse_float(
+            os.getenv("DEEP_RESCAN_MINUTES"), 60.0, name="DEEP_RESCAN_MINUTES"
+        ),
+        deep_rescan_pages=parse_int(
+            os.getenv("DEEP_RESCAN_PAGES"), 5, name="DEEP_RESCAN_PAGES"
+        ),
+        candidate_max_ratio=parse_float(
+            os.getenv("CANDIDATE_MAX_RATIO"), 0.75, name="CANDIDATE_MAX_RATIO"
+        ),
+        near_miss_alerts=parse_bool(os.getenv("NEAR_MISS_ALERTS"), True),
+        sold_price_discount=parse_float(
+            os.getenv("SOLD_PRICE_DISCOUNT"), 0.12, name="SOLD_PRICE_DISCOUNT"
+        ),
     )
 
     settings.validate()
@@ -853,6 +895,11 @@ LAPTOP_MIN_ROI = SETTINGS.laptop_min_roi
 LAPTOP_MIN_LISTING_PRICE = SETTINGS.laptop_min_listing_price
 MARKET_SBAZAR_ENABLED = SETTINGS.market_sbazar_enabled
 LOG_TO_FILE = SETTINGS.log_to_file
+DEEP_RESCAN_MINUTES = SETTINGS.deep_rescan_minutes
+DEEP_RESCAN_PAGES = SETTINGS.deep_rescan_pages
+CANDIDATE_MAX_RATIO = SETTINGS.candidate_max_ratio
+NEAR_MISS_ALERTS = SETTINGS.near_miss_alerts
+SOLD_PRICE_DISCOUNT = SETTINGS.sold_price_discount
 
 
 def require_telegram_config() -> None:

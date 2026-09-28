@@ -27,6 +27,7 @@ from curl_cffi.requests.exceptions import RequestException
 import config
 import database
 from contracts import ListingMode, ScrapedItem
+from scan_schedule import DeepScanSchedule, deep_pages
 
 
 logger = logging.getLogger(__name__)
@@ -2525,6 +2526,8 @@ def _process_listings(
     client: AukroClient,
     listings: list[CategoryListing],
     consecutive_known: int,
+    *,
+    stop_when_known: bool = True,
 ) -> tuple[int, bool]:
     """Process cards of one result page.
 
@@ -2600,6 +2603,9 @@ def _process_listings(
                             "auction_price_changed"
                         ]
                     ),
+                    # A relisted offer jumps to the top of "newest first":
+                    # a run of them must not look like the known tail.
+                    bool(result.get("relisted")),
                     fetched_detail,
                 )
             )
@@ -2610,7 +2616,8 @@ def _process_listings(
                 consecutive_known += 1
 
             if (
-                consecutive_known
+                stop_when_known
+                and consecutive_known
                 >= CONSECUTIVE_KNOWN_LIMIT
             ):
                 logger.debug(
@@ -2758,17 +2765,11 @@ def canonicalize_query_url(url: str) -> str:
     )
 
 
-# Category URLs already scanned by this process.  The first scan after a
-# (re)start goes deeper (FIRST_RUN_MAX_PAGES) to catch up on adverts that were
-# published while the bot was not running.
-_scanned_categories: set[str] = set()
+_deep_scans = DeepScanSchedule()
 
 
 def _max_pages_for(category_url: str) -> int:
-    if category_url in _scanned_categories:
-        return max(1, int(getattr(config, "MAX_PAGES", 1)))
-
-    return max(1, int(getattr(config, "FIRST_RUN_MAX_PAGES", 1)))
+    return max(1, int(getattr(config, "MAX_PAGES", 1)))
 
 
 def _sleep_between_pages() -> None:
@@ -2787,23 +2788,28 @@ def process_category(
     """Scan a category/search URL page by page (newest first).
 
     Stops at the first of:
-      * CONSECUTIVE_KNOWN_LIMIT unchanged adverts in a row (already known);
-      * MAX_PAGES (FIRST_RUN_MAX_PAGES on the first scan after start);
+      * CONSECUTIVE_KNOWN_LIMIT unchanged adverts in a row (already known),
+        except on deep scans (see scan_schedule);
+      * MAX_PAGES (FIRST_RUN_MAX_PAGES on the first scan after start,
+        DEEP_RESCAN_PAGES on deep scans);
       * an empty page or a page with no new advert ids (end of results, or
         the site ignored the page parameter - protects against loops);
       * no next-page URL.
     """
-    max_pages = _max_pages_for(category_url)
+    first_scan = _deep_scans.is_first(category_url)
+    deep = _deep_scans.start(category_url)
+    max_pages = deep_pages(first_scan) if deep else _max_pages_for(category_url)
     url = category_url
     consecutive_known = 0
     seen_ids: set[str] = set()
 
     for page in range(1, max_pages + 1):
         logger.info(
-            "Checking Aukro: %s (page %d/%d)",
+            "Checking Aukro: %s (page %d/%d%s)",
             url,
             page,
             max_pages,
+            ", deep scan" if deep else "",
         )
 
         html = client.get_html(url)
@@ -2829,6 +2835,7 @@ def process_category(
             client,
             fresh,
             consecutive_known,
+            stop_when_known=not deep,
         )
 
         if stop or page >= max_pages:
@@ -2841,8 +2848,6 @@ def process_category(
 
         _sleep_between_pages()
         url = next_url
-
-    _scanned_categories.add(category_url)
 
 
 def run_once(
