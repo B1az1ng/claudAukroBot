@@ -220,7 +220,7 @@ class Settings:
     manual_price_requests: bool = False
     # A fixed price below this share of the market price is treated as a
     # scam/broken/replica bait rather than a deal (0 disables the check).
-    suspicious_price_ratio: float = 0.5
+    suspicious_price_ratio: float = 0.0
     # The scrapers store a listing first and load its detail page (the
     # description) a moment later.  The engine waits for the description at
     # most this long, so "iCloud lock"/"nefunkční" in the text are not missed.

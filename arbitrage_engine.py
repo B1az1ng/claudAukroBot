@@ -1169,7 +1169,8 @@ AIRPODS_SUSPICIOUS_PRICE_RATIO = 0.6
 def _suspicious_price_ratio(model_key: str | None = None) -> float:
     ratio = float(getattr(config, "SUSPICIOUS_PRICE_RATIO", 0.0) or 0.0)
 
-    if ratio > 0 and str(model_key or "").startswith("airpods"):
+    # Kept even with the general check off (SUSPICIOUS_PRICE_RATIO=0).
+    if str(model_key or "").startswith("airpods"):
         return max(ratio, AIRPODS_SUSPICIOUS_PRICE_RATIO)
 
     return ratio
@@ -1369,7 +1370,7 @@ def laptop_candidate(
         total_cost > ratio * median
         or gain < min_profit
         # Far below everyone else: a broken, locked or fake one.
-        or total_cost < max(_suspicious_price_ratio(), 0.45) * median
+        or total_cost < _suspicious_price_ratio() * median
     ):
         return None
 
