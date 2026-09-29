@@ -51,6 +51,7 @@ WORKER_INTERVAL_MAX = 4.0
 OUTBOX_BATCH_SIZE = 100
 
 COMMAND_RETRY_DELAY = 2.0
+NOT_REPEATABLE_COMMANDS = frozenset({"/sold"})
 
 DEAL_NOTIFICATION_KIND = "deal"
 CANDIDATE_NOTIFICATION_KIND = "candidate"
@@ -217,9 +218,35 @@ def _format_risks(
         return "не обнаружены"
 
     return ", ".join(
-        _escape(flag)
+        _escape(_risk_label(flag))
         for flag in flags
     )
+
+
+RISK_LABELS: dict[str, str] = {
+    "scam_risk": "⚠️ похоже на мошенничество (за границей / только почтой / предоплата)",
+    "firm_price": "цена твёрдая, торг не предлагается",
+    "aftermarket_display": "заменённый/неоригинальный экран",
+    "battery_below_80": "батарея ниже 80 %",
+    "service_battery": "батарея «сервис»",
+    "no_charger": "без зарядки",
+    "no_warranty": "без гарантии",
+    "untested": "не проверено продавцом",
+    "cracked": "трещина",
+    "non_genuine_part": "неоригинальная деталь",
+    "low_seller_reviews": "мало отзывов у продавца",
+    "minor_battery_issue": "батарея изношена/неисправна",
+    "minor_port_issue": "не работает разъём",
+    "minor_key_issue": "не работает клавиша",
+    "minor_webcam_issue": "не работает веб-камера",
+    "minor_touchpad_issue": "дефект тачпада/сканера",
+    "minor_cosmetic_crack": "трещина на корпусе",
+    "minor_display_pixel": "битый пиксель",
+}
+
+
+def _risk_label(flag: str) -> str:
+    return RISK_LABELS.get(flag, flag)
 
 
 def _format_seller(
@@ -330,6 +357,62 @@ def _no_preview_kwargs() -> dict[str, Any]:
     return {"disable_web_page_preview": True}
 
 
+# Telegram allows about one message per second to one chat; a burst of 30
+# alerts after a start ran into 429 errors and endless retries.
+SEND_MIN_INTERVAL = 1.1
+TELEGRAM_BACKOFF_MIN = 5.0
+TELEGRAM_BACKOFF_MAX = 300.0
+
+_last_send_at = 0.0
+_telegram_pause_until = 0.0
+_telegram_backoff = 0.0
+
+
+def _telegram_paused() -> bool:
+    return time.monotonic() < _telegram_pause_until
+
+
+def _telegram_unavailable(exc: BaseException) -> float | None:
+    """Seconds to pause sending when ``exc`` means Telegram is unreachable
+    or rate-limits us; None for any other error (a bad message etc.)."""
+    global _telegram_pause_until, _telegram_backoff
+
+    retry_after: float | None = None
+
+    if getattr(exc, "error_code", None) == 429:
+        result = getattr(exc, "result_json", None) or {}
+        parameters = result.get("parameters") if isinstance(result, dict) else None
+        retry_after = float((parameters or {}).get("retry_after") or 5)
+    elif not isinstance(exc, requests.exceptions.RequestException):
+        return None
+
+    _telegram_backoff = (
+        min(TELEGRAM_BACKOFF_MAX, max(TELEGRAM_BACKOFF_MIN, _telegram_backoff * 2))
+        if retry_after is None
+        else min(TELEGRAM_BACKOFF_MAX, retry_after + 1)
+    )
+    _telegram_pause_until = time.monotonic() + _telegram_backoff
+    return _telegram_backoff
+
+
+def _log_send_failure(what: str, item: dict[str, Any], exc: BaseException) -> bool:
+    """Log a failed send.  True when the cycle should stop (Telegram down or
+    rate limit): one line instead of a traceback per queued message."""
+    pause = _telegram_unavailable(exc)
+
+    if pause is not None:
+        logger.warning(
+            "Telegram unavailable (%s: %s); pausing sends for %.0f s",
+            type(exc).__name__,
+            str(exc)[:120],
+            pause,
+        )
+        return True
+
+    logger.exception("Failed %s notification for db_id=%r", what, item.get("id"))
+    return False
+
+
 def _send_html(
     bot: telebot.TeleBot,
     text: str,
@@ -338,6 +421,8 @@ def _send_html(
     model_key: str | None = None,
     markup: types.InlineKeyboardMarkup | None = None,
 ) -> types.Message:
+    global _last_send_at, _telegram_backoff
+
     kwargs: dict[str, Any] = {
         "parse_mode": "HTML",
         **_no_preview_kwargs(),
@@ -349,11 +434,18 @@ def _send_html(
     if markup is not None:
         kwargs["reply_markup"] = markup
 
-    return bot.send_message(
+    wait = SEND_MIN_INTERVAL - (time.monotonic() - _last_send_at)
+    if wait > 0:
+        time.sleep(wait)
+
+    message = bot.send_message(
         _telegram_chat_id(),
         text,
         **kwargs,
     )
+    _last_send_at = time.monotonic()
+    _telegram_backoff = 0.0
+    return message
 
 
 def _listing_url(
@@ -934,8 +1026,13 @@ def handle_incoming_message(
                 _handle_command(bot, text, reply_id)
             except requests.exceptions.ConnectionError:
                 # A dropped connection to Telegram ("WinError 10054") would
-                # otherwise lose the answer; commands are safe to repeat.
-                logger.warning("Telegram connection dropped; retrying %s", text.split()[0])
+                # otherwise lose the answer.  /sold stores a sale before it
+                # answers: repeating it would store the sale twice.
+                command = text.split()[0].split("@")[0].lower()
+                if command in NOT_REPEATABLE_COMMANDS:
+                    logger.warning("Telegram connection dropped after %s; not repeated", command)
+                    return
+                logger.warning("Telegram connection dropped; retrying %s", command)
                 time.sleep(COMMAND_RETRY_DELAY)
                 _handle_command(bot, text, reply_id)
             return
@@ -1403,11 +1500,22 @@ def _condition_text(item: dict[str, Any]) -> str:
     if adjustment.is_neutral:
         return ""
 
-    return (
-        "Учтено состояние: "
-        + _escape(", ".join(adjustment.reasons))
-        + "\n"
-    )
+    # Only discounts change the calculation (condition_adjusted_reference).
+    minus = [reason for reason in adjustment.reasons if "+" not in reason]
+    plus = [reason for reason in adjustment.reasons if "+" in reason]
+    text = ""
+
+    if minus:
+        text += "Учтено состояние: " + _escape(", ".join(minus)) + "\n"
+
+    if plus:
+        text += (
+            "Плюсы (в расчёт не входят): "
+            + _escape(", ".join(reason.split(" (")[0] for reason in plus))
+            + "\n"
+        )
+
+    return text
 
 
 def _sold_price_text(market_price: int, total_cost: int) -> str:
@@ -1489,6 +1597,8 @@ def _build_deal_message(
     return (
         "🚨 <b>ПОТЕНЦИАЛЬНЫЙ ФЛИП</b>\n\n"
         f"<b>{_escape(item.get('title'))}</b>\n\n"
+        + _scam_warning_text(item)
+        + ""
         f"Площадка: {_escape(platform)}"
         + (
             " 🛡 защита покупателя (порог прибыли снижен)"
@@ -1561,6 +1671,89 @@ def _build_deal_message(
             if model_key
             else ""
         )
+    )
+
+
+
+# One dealer listing five identical Dell Latitude 5520 at 4 400 - 4 900 CZK
+# is one message, not five: the same seller's same model is announced again
+# within this time only when it is cheaper.
+SAME_SELLER_REPEAT_HOURS = 24
+
+
+def _same_seller_model_announced(item: dict[str, Any], kind: str) -> bool:
+    seller_id = str(item.get("seller_id") or "").strip()
+    seller_name = str(item.get("seller_name") or "").strip()
+    model = str(item.get("normalized_model") or "")
+    price = item.get("buy_now_price")
+
+    if not (seller_id or seller_name) or not model or price is None:
+        return False
+
+    group = model_group_key(model) or price_group_key(model) or model
+    since = (
+        datetime.now(timezone.utc) - timedelta(hours=SAME_SELLER_REPEAT_HOURS)
+    ).isoformat()
+
+    try:
+        rows = _recent_same_seller_rows(item, kind, since, seller_id, seller_name)
+    except Exception:
+        logger.debug("Same-seller check failed for db_id=%r", item.get("id"), exc_info=True)
+        return False
+
+    for row in rows:
+        other = str(row["normalized_model"] or "")
+        other_group = model_group_key(other) or price_group_key(other) or other
+        if other_group == group and (
+            row["buy_now_price"] is None or int(price) >= int(row["buy_now_price"])
+        ):
+            return True
+
+    return False
+
+
+def _recent_same_seller_rows(
+    item: dict[str, Any], kind: str, since: str, seller_id: str, seller_name: str
+) -> list[Any]:
+    with database._connect() as conn:
+        return conn.execute(
+            """
+            SELECT s.normalized_model, s.buy_now_price
+            FROM notifications n
+            JOIN scraped_items s ON s.id = n.item_db_id
+            WHERE n.kind = ?
+              AND n.sent_at >= ?
+              AND s.id != ?
+              AND s.platform = ?
+              AND (
+                    (? != '' AND s.seller_id = ?)
+                 OR (? != '' AND s.seller_name = ?)
+              )
+            """,
+            (
+                kind, since, int(item["id"]), item.get("platform"),
+                seller_id, seller_id, seller_name, seller_name,
+            ),
+        ).fetchall()
+
+
+def _finish_status(item: dict[str, Any], status: str) -> None:
+    """Set the status after a message; a listing changed meanwhile (price
+    cut stored by a scraper while we were sending) goes back to analysis."""
+    db_id = int(item["id"])
+    database.update_item_status(db_id, status)
+
+    revision = item.get("revision")
+    if revision is not None:
+        database.reopen_if_changed(db_id, int(revision))
+
+
+def _scam_warning_text(item: dict[str, Any]) -> str:
+    if "scam_risk" not in _risk_flags(item.get("risk_flags")):
+        return ""
+    return (
+        "⚠️ <b>Похоже на мошенничество</b> (за границей / только почтой / "
+        "предоплата): не платите заранее.\n\n"
     )
 
 
@@ -1664,6 +1857,11 @@ def _process_ready_deal(
         )
         return
 
+    if _same_seller_model_announced(item, DEAL_NOTIFICATION_KIND):
+        logger.info("Deal db_id=%d skipped: same seller's model already announced", db_id)
+        database.update_item_status(db_id, "deal_notified")
+        return
+
     text = _build_deal_message(
         item,
         market_price=(
@@ -1695,10 +1893,7 @@ def _process_ready_deal(
         sent_message.message_id,
     )
 
-    database.update_item_status(
-        db_id,
-        "deal_notified",
-    )
+    _finish_status(item, "deal_notified")
 
     logger.info(
         (
@@ -1720,22 +1915,20 @@ def process_ready_deals(
     )
 
     for item in items:
+        if _telegram_paused():
+            break
+
         try:
             _process_ready_deal(
                 bot,
                 item,
             )
 
-        except Exception:
+        except Exception as exc:
             # Crucially: status remains ready_to_notify if send_message
             # fails, so the worker can retry later.
-            logger.exception(
-                (
-                    "Failed deal notification "
-                    "for db_id=%r"
-                ),
-                item.get("id"),
-            )
+            if _log_send_failure("deal", item, exc):
+                break
 
     return len(items)
 
@@ -1821,7 +2014,9 @@ def _process_near_miss(
 
     dedupe_key = f"near_miss:{item['buy_now_price']}"
 
-    if database.was_notification_sent(db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key):
+    if database.was_notification_sent(
+        db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key
+    ) or _same_seller_model_announced(item, NEAR_MISS_NOTIFICATION_KIND):
         database.update_item_status(db_id, "near_miss_notified")
         return
 
@@ -1837,18 +2032,21 @@ def _process_near_miss(
     database.record_notification(
         db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
     )
-    database.update_item_status(db_id, "near_miss_notified")
+    _finish_status(item, "near_miss_notified")
 
 
 def process_near_misses(bot: telebot.TeleBot) -> int:
     items = database.get_items_by_status("near_miss_ready")
 
     for item in items:
+        if _telegram_paused():
+            break
         try:
             _process_near_miss(bot, item)
-        except Exception:
+        except Exception as exc:
             # Status stays near_miss_ready: retried next cycle.
-            logger.exception("Failed near-miss notification for db_id=%r", item.get("id"))
+            if _log_send_failure("near-miss", item, exc):
+                break
 
     return len(items)
 
@@ -1868,7 +2066,12 @@ def _build_candidate_message(
         f"Площадка: {_escape(_platform_name(item))}\n\n"
         f"Цена: <b>{_money(item.get('buy_now_price'))}</b> "
         f"(итого закупка {_money(candidate['total_cost'])})\n"
-        f"Другие продавцы этой модели ({candidate['sellers']}): "
+        + (
+            "Другие продавцы <b>такой же конфигурации</b>"
+            if candidate.get("same_config")
+            else "Другие продавцы этой модели (разные конфигурации)"
+        )
+        + f" ({candidate['sellers']}): "
         f"{_money(candidate['low'])}–{_money(candidate['high'])}, "
         f"медиана <b>{_money(candidate['median'])}</b>\n"
         f"Возможная прибыль: ~<b>{_money(candidate['gain'])}</b>\n"
@@ -1880,7 +2083,8 @@ def _build_candidate_message(
         + _seller_message_text(item, None)
         + "Модель:\n"
         f"{_escape(model_key)}\n\n"
-        "Если цена верная, задайте её:\n"
+        "Если цена верная, можно задать её (ручная цена действует, пока вы "
+        "её не смените):\n"
         f"<code>/price {_escape(model)} {candidate['median'] // 100 * 100} "
         f"{max(0, compute_max_total_cost(candidate['median'] // 100 * 100, model))}</code>\n\n"
         "Продавец:\n"
@@ -1909,12 +2113,16 @@ def _process_candidate(
     candidate = laptop_candidate(item, model_key)
 
     if candidate is None:
-        database.update_item_status(db_id, "ignored")
+        # No longer a candidate: the engine decides what else it is (a price
+        # request, ignore) instead of dropping it here.
+        database.update_item_status(db_id, "new")
         return
 
     dedupe_key = f"candidate:{item['buy_now_price']}"
 
-    if database.was_notification_sent(db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key):
+    if database.was_notification_sent(
+        db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key
+    ) or _same_seller_model_announced(item, CANDIDATE_NOTIFICATION_KIND):
         database.update_item_status(db_id, "candidate_notified")
         return
 
@@ -1922,17 +2130,20 @@ def _process_candidate(
     database.record_notification(
         db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
     )
-    database.update_item_status(db_id, "candidate_notified")
+    _finish_status(item, "candidate_notified")
 
 
 def process_candidates(bot: telebot.TeleBot) -> int:
     items = database.get_items_by_status("candidate_ready")
 
     for item in items:
+        if _telegram_paused():
+            break
         try:
             _process_candidate(bot, item)
-        except Exception:
-            logger.exception("Failed candidate notification for db_id=%r", item.get("id"))
+        except Exception as exc:
+            if _log_send_failure("candidate", item, exc):
+                break
 
     return len(items)
 
@@ -2819,15 +3030,25 @@ def maybe_send_daily_summary(
     if local.hour < hour or database.get_state(DAILY_SUMMARY_STATE_KEY) == today:
         return False
 
-    # Mark first: a failing send must not turn into a message every cycle.
+    # Mark first: a failing send must not turn into a message every cycle
+    # (the worker pauses on a Telegram outage and tries again afterwards).
+    previous = database.get_state(DAILY_SUMMARY_STATE_KEY)
     database.set_state(DAILY_SUMMARY_STATE_KEY, today)
-    _send_html(bot, build_daily_summary(now))
+    try:
+        _send_html(bot, build_daily_summary(now))
+    except Exception as exc:
+        if _telegram_unavailable(exc) is not None:
+            database.set_state(DAILY_SUMMARY_STATE_KEY, previous or "")
+        raise
     return True
 
 
 def run_worker_cycle(
     bot: telebot.TeleBot,
 ) -> None:
+    if _telegram_paused():
+        return
+
     # Auctions are most time-sensitive.
     process_auction_outbox(
         bot

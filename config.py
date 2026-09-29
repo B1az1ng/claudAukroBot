@@ -324,6 +324,12 @@ class Settings:
                 "MIN_ROI cannot be negative"
             )
 
+        # A share, not percent: MIN_ROI=15 would silently mean "no deals".
+        if self.min_roi > 2:
+            raise ConfigError(
+                "MIN_ROI is a share (0.15 = 15 %), not a percentage"
+            )
+
         if self.low_seller_review_threshold < 0:
             raise ConfigError(
                 "LOW_SELLER_REVIEW_THRESHOLD cannot be negative"
@@ -778,9 +784,9 @@ def load_settings() -> Settings:
             "LAPTOP_MIN_LISTING_PRICE", 3_000, int
         ),
         market_sbazar_enabled=parse_bool(
-            os.getenv("MARKET_SBAZAR_ENABLED"), True
+            os.getenv("MARKET_SBAZAR_ENABLED"), True, name="MARKET_SBAZAR_ENABLED"
         ),
-        log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True),
+        log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True, name="LOG_TO_FILE"),
         deep_rescan_minutes=parse_float(
             os.getenv("DEEP_RESCAN_MINUTES"), 60.0, name="DEEP_RESCAN_MINUTES"
         ),
@@ -790,7 +796,9 @@ def load_settings() -> Settings:
         candidate_max_ratio=parse_float(
             os.getenv("CANDIDATE_MAX_RATIO"), 0.75, name="CANDIDATE_MAX_RATIO"
         ),
-        near_miss_alerts=parse_bool(os.getenv("NEAR_MISS_ALERTS"), True),
+        near_miss_alerts=parse_bool(
+            os.getenv("NEAR_MISS_ALERTS"), True, name="NEAR_MISS_ALERTS"
+        ),
         sold_price_discount=parse_float(
             os.getenv("SOLD_PRICE_DISCOUNT"), 0.12, name="SOLD_PRICE_DISCOUNT"
         ),
