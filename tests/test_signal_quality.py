@@ -115,7 +115,11 @@ def test_suspicious_price_ratio_is_validated(monkeypatch: pytest.MonkeyPatch) ->
         ("iPhone 14 Pro 256GB", "Rozbitý displej.", "manual_review"),
         ("iPhone 13 Pro 256GB", "Vadný Face ID.", "manual_review"),
         ("iPhone 13 Pro 256GB", "Face ID nejde.", "manual_review"),
-        ("iPhone 13 Pro 256GB", "Neoriginální displej.", "manual_review"),
+        # A third-party iPhone display is a −10 % price discount
+        # (aftermarket_display), no longer a manual review; a third-party
+        # battery still is.
+        ("iPhone 13 Pro 256GB", "Neoriginální displej.", "accept"),
+        ("iPhone 13 Pro 256GB", "Neoriginální baterie.", "manual_review"),
         ("iPhone 13 Pro 128GB", "Displej nesvítí.", "manual_review"),
         ("iPhone 13 Pro 128GB", "Nenabíjí.", "manual_review"),
     ],

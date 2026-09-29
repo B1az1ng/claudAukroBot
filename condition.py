@@ -19,29 +19,45 @@ MAX_FACTOR = 1.05
 # Market-price discount per minor defect (a used-market buyer's haircut
 # that also covers the repair).
 MINOR_DEFECT_PENALTIES: dict[str, tuple[float, str]] = {
-    "battery_issue": (0.10, "батарея неисправна"),
+    "battery_issue": (0.10, "батарея изношена/неисправна"),
     "webcam_issue": (0.05, "не работает веб-камера"),
     "port_issue": (0.05, "не работает разъём"),
     "key_issue": (0.05, "не работает клавиша/кнопка"),
     "touchpad_issue": (0.05, "дефект тачпада/сканера"),
     "cosmetic_crack": (0.05, "трещина на корпусе"),
     "display_pixel": (0.05, "битый пиксель"),
+    "backlight_issue": (0.05, "не работает подсветка клавиатуры"),
+    "reader_issue": (0.05, "не работает картридер/привод"),
+}
+
+# Discounts for classifier risk flags that are matched as they are (not
+# "minor_<flag>"): an iPhone/iPad with a replaced/third-party screen.
+RISK_FLAG_PENALTIES: dict[str, tuple[float, str]] = {
+    "aftermarket_display": (0.10, "заменённый экран"),
 }
 
 # "baterie 85 %", "kondice baterie: 85%", "stav baterie 85", "battery 85%",
-# "85 % baterie", "zdraví baterie 91 %".
+# "85 % baterie", "zdraví baterie 91 %", "Maximální kapacita 84 %",
+# "BH 78 %".  A number followed by a unit is no percentage: "Paměť a
+# baterie: 64 GB", "baterie 79 nabíjecích cyklů", "vydrží 60 hodin".
+_NOT_A_PERCENT = (
+    r"(?!\s*(?:[.,]?\d|gb\b|tb\b|mb\b|mah\b|wh\b|w\b|v\b|h\b|hod\w*|min\w*|"
+    r"cykl\w*|nab[ií]jec\w*|dn[ůuíi]\w*|let\b|rok\w*|m[eě]s[ií]c\w*|k[čc]\b|czk\b|x\b))"
+)
 _BATTERY_RE = re.compile(
     r"(?:"
-    r"(?:bateri[ea]|baterky|battery|kondice|zdrav[ií])"
-    r"[^\d\n]{0,25}?(?P<a>\d{2,3})\s*%?"
-    r"|(?P<b>\d{2,3})\s*%\s*(?:kondice\s+)?(?:bateri[ea]|baterky|battery)"
+    r"(?:bateri[ea]|baterk[ay]|battery|kondice|zdrav[ií]|kapacit[aeuy]|\bbh\b)"
+    r"[^\d\n]{0,25}?(?P<a>\d{2,3})\b" + _NOT_A_PERCENT + r"\s*%?"
+    # "baterka šla z 84 % na 75 %": the second value is today's.
+    r"(?:\s*(?:na|->|→)\s*(?P<c>\d{2,3})\s*%)?"
+    r"|(?P<b>\d{2,3})\s*%\s*(?:kondice\s+)?(?:bateri[ea]|baterk[ay]|battery)"
     r")",
     re.IGNORECASE,
 )
 
 _BATTERY_REPLACED_RE = re.compile(
     r"(?:neorigin[aá]ln\w*\s+bateri|bateri\w*\s+(?:byla\s+)?(?:vym[eě]n[eě]n|m[eě]n[eě]n)"
-    r"|vym[eě]n[eě]n\w*\s+bateri|nov[aá]\s+bateri)",
+    r"|vym[eě]n[eě]n\w*\s+bater[ik]|nov[aá]\s+bater[ik])",
     re.IGNORECASE,
 )
 
@@ -61,11 +77,19 @@ _WEAR_WORD = (
 _WEAR_RE = re.compile(r"\b" + _WEAR_WORD, re.IGNORECASE)
 
 # "bez známek opotřebení", "bez jediného škrábance", "nikdy nebyl
-# poškrábaný", "žádné oděrky ani škrábance": the opposite of wear.
+# poškrábaný", "žádné oděrky ani škrábance", "ani jeden škrábanec",
+# "Škrábance: žádné", "Oděrky nejsou": the opposite of wear.  A dealer
+# template label "Opotřebení: STAV PĚKNÝ" is no wear either.
 _NEGATED_WEAR_RE = re.compile(
-    r"\b(?:bez|nikdy\s+(?:nebyl\w*|nem[eě]l\w*)|nebyl\w*|nem[aá]|[zž][aá]dn\w*)\s+"
+    r"\b(?:bez|nikdy\s+(?:nebyl\w*|nem[eě]l\w*)|nebyl\w*|nem[aá]|[zž][aá]dn(?![ií])\w*|"
+    r"ani(?:\s+jed(?:en|in\w*|na|no))?)\s+"
     r"(?:\w+\s+){0,2}?" + _WEAR_WORD
-    + r"(?:\s*(?:,|a|ani|[cč]i|nebo)\s+(?:\w+\s+)?" + _WEAR_WORD + r")*",
+    + r"(?:\s*(?:,|a|ani|[cč]i|nebo)\s+(?:\w+\s+)?" + _WEAR_WORD + r")*"
+    r"|\b" + _WEAR_WORD + r"\b\s*:?\s*(?:[zž][aá]dn(?![ií])\w*|nejsou|nen[ií]|nic|0|ne)\b"
+    # ... closing the clause: not "až na malé oděrky žádné známky používání"
+    r"(?=\s*(?:[,.;!?)\n]|$|a\s|ani\s))"
+    r"|\bopot[rř]eben[ií]\s*:\s*(?:stav\b[^\n,.;]*|[zž][aá]dn(?![ií])\w*|bez\b[^\n,.;]*|"
+    r"nulov\w*|zanedbateln\w*|nen[ií]\b)",
     re.IGNORECASE,
 )
 
@@ -77,6 +101,14 @@ _CLEAN_RE = re.compile(
 
 _BOX_RE = re.compile(
     r"\b(?:krabi[cč]\w*|origin[aá]ln[ií]\s+balen[ií]|kompletn[ií]\s+balen[ií])",
+    re.IGNORECASE,
+)
+# "bez krabice", "krabička chybí", "krabici nemám": no box bonus.
+_NO_BOX_RE = re.compile(
+    r"\bbez\s+(?:\w+\s+)?krabi[cč]\w*"
+    r"|\bkrabi[cč]\w*\s+(?:\w+\s+)?(?:chyb[ií]|nen[ií]|nem[aá]m|nedod\w*|nep[rř]ikl\w*|"
+    r"nebude|nem[aá]me|u\s+sebe\s+nem[aá]m)"
+    r"|\bnem[aá]m\s+(?:\w+\s+)?krabi[cč]\w*",
     re.IGNORECASE,
 )
 
@@ -99,7 +131,7 @@ def battery_percent(text: str) -> int | None:
     values = []
 
     for match in _BATTERY_RE.finditer(text):
-        value = int(match.group("a") or match.group("b"))
+        value = int(match.group("c") or match.group("a") or match.group("b"))
 
         if 50 <= value <= 100:
             values.append(value)
@@ -117,10 +149,17 @@ def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
     factor = 1.0
     reasons: list[str] = []
 
+    flags = item.get("risk_flags") or []
+    if isinstance(flags, str):
+        flags = [flags]
+
     battery = battery_percent(text) if is_iphone else None
     replaced = bool(_BATTERY_REPLACED_RE.search(text))
+    # A worn battery found by the classifier is the same flaw as a low
+    # percentage: its discount replaces the percentage one, never adds up.
+    worn_battery = "minor_battery_issue" in flags
 
-    if battery is not None:
+    if battery is not None and not worn_battery:
         if battery < 80:
             factor -= 0.10
             reasons.append(f"батарея {battery}% (−10%)")
@@ -144,17 +183,19 @@ def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
         factor += 0.03
         reasons.append("как новый (+3%)")
 
-    if is_iphone and _BOX_RE.search(text):
+    if is_iphone and _BOX_RE.search(text) and not _NO_BOX_RE.search(text):
         factor += 0.01
         reasons.append("с коробкой (+1%)")
 
     # Minor defects found by the classifier (listing_classifier
     # find_minor_defects): the listing is still a candidate, but cheaper.
-    flags = item.get("risk_flags") or []
-    if isinstance(flags, str):
-        flags = [flags]
     for flag, (penalty, label) in MINOR_DEFECT_PENALTIES.items():
         if f"minor_{flag}" in flags:
+            factor -= penalty
+            reasons.append(f"{label} (−{round(penalty * 100)}%)")
+
+    for flag, (penalty, label) in RISK_FLAG_PENALTIES.items():
+        if flag in flags:
             factor -= penalty
             reasons.append(f"{label} (−{round(penalty * 100)}%)")
 
