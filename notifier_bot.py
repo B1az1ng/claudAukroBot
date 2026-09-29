@@ -1737,6 +1737,71 @@ def _recent_same_seller_rows(
         ).fetchall()
 
 
+# A listing not seen by a scraper for this long is probably sold: it is not
+# announced (26-35 h old adverts went out after a restart).
+NOTIFY_MAX_AGE_HOURS = 6
+# More messages about one seller's adverts wait for the next hour (a shop
+# re-pricing 19 MacBooks sent 19 messages in 7 minutes).
+SELLER_MESSAGES_PER_HOUR = 3
+
+
+def _hours_since_seen(item: dict[str, Any]) -> float | None:
+    raw = item.get("last_seen_at")
+
+    if not isinstance(raw, str) or not raw:
+        return None
+
+    try:
+        seen = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=timezone.utc)
+
+    return (datetime.now(timezone.utc) - seen).total_seconds() / 3600
+
+
+def _too_old_to_announce(item: dict[str, Any]) -> bool:
+    hours = _hours_since_seen(item)
+    return hours is not None and hours > NOTIFY_MAX_AGE_HOURS
+
+
+def _seller_quota_used(item: dict[str, Any]) -> bool:
+    seller_id = str(item.get("seller_id") or "").strip()
+    seller_name = str(item.get("seller_name") or "").strip()
+
+    if not (seller_id or seller_name):
+        return False
+
+    since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+
+    try:
+        with database._connect() as conn:
+            count = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM notifications n
+                JOIN scraped_items s ON s.id = n.item_db_id
+                WHERE n.sent_at >= ?
+                  AND s.id != ?
+                  AND s.platform = ?
+                  AND (
+                        (? != '' AND s.seller_id = ?)
+                     OR (? != '' AND s.seller_name = ?)
+                  )
+                """,
+                (
+                    since, int(item["id"]), item.get("platform"),
+                    seller_id, seller_id, seller_name, seller_name,
+                ),
+            ).fetchone()[0]
+    except Exception:
+        return False
+
+    return int(count) >= SELLER_MESSAGES_PER_HOUR
+
+
 def _finish_status(item: dict[str, Any], status: str) -> None:
     """Set the status after a message; a listing changed meanwhile (price
     cut stored by a scraper while we were sending) goes back to analysis."""
@@ -1857,10 +1922,22 @@ def _process_ready_deal(
         )
         return
 
-    if _same_seller_model_announced(item, DEAL_NOTIFICATION_KIND):
-        logger.info("Deal db_id=%d skipped: same seller's model already announced", db_id)
+    if _same_seller_model_announced(item, DEAL_NOTIFICATION_KIND) or (
+        database.was_notification_sent(
+            db_id, CANDIDATE_NOTIFICATION_KIND, f"candidate:{item['buy_now_price']}"
+        )
+    ):
+        logger.info("Deal db_id=%d skipped: already announced (same seller / candidate)", db_id)
         database.update_item_status(db_id, "deal_notified")
         return
+
+    if _too_old_to_announce(item):
+        logger.info("Deal db_id=%d not announced: not seen for %d h", db_id, NOTIFY_MAX_AGE_HOURS)
+        database.update_item_status(db_id, "ignored")
+        return
+
+    if _seller_quota_used(item):
+        return  # the next hour
 
     text = _build_deal_message(
         item,
@@ -2020,6 +2097,13 @@ def _process_near_miss(
         database.update_item_status(db_id, "near_miss_notified")
         return
 
+    if _too_old_to_announce(item):
+        database.update_item_status(db_id, "ignored")
+        return
+
+    if _seller_quota_used(item):
+        return
+
     text = _build_near_miss_message(
         item,
         analysis=analysis,
@@ -2124,6 +2208,13 @@ def _process_candidate(
         db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key
     ) or _same_seller_model_announced(item, CANDIDATE_NOTIFICATION_KIND):
         database.update_item_status(db_id, "candidate_notified")
+        return
+
+    if _too_old_to_announce(item):
+        database.update_item_status(db_id, "ignored")
+        return
+
+    if _seller_quota_used(item):
         return
 
     sent_message = _send_html(bot, _build_candidate_message(item, candidate), item=item)

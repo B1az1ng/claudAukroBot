@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import logging
 import sqlite3
 import statistics
@@ -1339,11 +1340,19 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
     from normalizer import model_group_key, price_group_key
 
     use_auto = _auto_prices_enabled()
+    model = model_group_key(key)
     keys = list(dict.fromkeys(
         candidate
-        for candidate in (key, price_group_key(key), model_group_key(key))
+        for candidate in (key, price_group_key(key), model)
         if candidate
     ))
+    # A Pro/Max MacBook model now includes its RAM ("macbook pro 14 m1 pro
+    # 16gb"); your earlier /price for "macbook pro 14 m1 pro" still counts.
+    # Only yours: an automatic price of all RAM sizes is what was wrong.
+    legacy = None
+    if model and model.startswith("macbook") and re.search(r" \d+gb$", model):
+        legacy = re.sub(r" \d+gb$", "", model)
+        keys.append(legacy)
 
     with _connect() as conn:
         rows = {
@@ -1368,7 +1377,7 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
 
     for candidate in keys:
         row = rows.get(candidate)
-        if row is not None:
+        if row is not None and candidate != legacy:
             return row
 
     return None

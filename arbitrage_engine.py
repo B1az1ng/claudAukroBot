@@ -945,6 +945,9 @@ def condition_adjusted_reference(
     # baterie, jako nový" is what the asking prices already assume, and a
     # +3 % bonus alone turned offers into deals.  Only discounts count.
     factor = min(adjustment.factor, 1.0)
+    # DECISION_PRICE_FACTOR: decide on a realistic sale price, not on the
+    # asking-price estimate (real sales are ~12 % lower).
+    factor *= float(getattr(config, "DECISION_PRICE_FACTOR", 1.0) or 1.0)
 
     if factor < 1.0:
         market = int(market * factor) // 100 * 100
@@ -1154,6 +1157,9 @@ NO_SOFT_ALERT_FLAGS = frozenset({"firm_price", "scam_risk"})
 def _flags_of(item: dict[str, Any]) -> list[str]:
     flags = item.get("risk_flags") or []
     return [flags] if isinstance(flags, str) else list(flags)
+# Candidates need this many other sellers (2 were often one dealer's
+# cross-post plus one odd configuration).
+CANDIDATE_MIN_SELLERS = 3
 # Second-highest / second-lowest price of the other sellers above this:
 # the "model" mixes generations, no candidate.
 CANDIDATE_MAX_SPREAD = 2.0
@@ -1207,7 +1213,31 @@ def near_miss_alert_price(
     if not near_miss.is_near_miss(analysis, item):
         return None
 
-    return haggle_target(item, reference)
+    target = haggle_target(item, reference)
+
+    if target is None:
+        return None
+
+    # Real profit at the target: sold SOLD_PRICE_DISCOUNT below the
+    # estimate.  63 "almost a deal" messages in 3 h brought ~200 CZK each.
+    minimum = int(getattr(config, "NEAR_MISS_MIN_REAL_PROFIT", 0) or 0)
+    if minimum > 0 and realistic_profit(
+        {**item, "buy_now_price": target}, reference
+    ) < minimum:
+        return None
+
+    return target
+
+
+def realistic_profit(item: dict[str, Any], reference: ReferencePrice) -> int:
+    """Profit if the device sells SOLD_PRICE_DISCOUNT below the estimate."""
+    analysis = calculate_fixed_deal(item, reference)
+    discount = float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)
+    base = condition_adjusted_reference(item, reference).market_price
+    # The decision factor already lowered the market: do not apply twice.
+    factor = float(getattr(config, "DECISION_PRICE_FACTOR", 1.0) or 1.0)
+    sale = int(base / factor * (1 - discount)) if factor > 0 else base
+    return sale - calculate_selling_cost(sale) - analysis.total_cost
 
 
 def laptop_candidate(
@@ -1219,7 +1249,7 @@ def laptop_candidate(
     ask for the same model: at most CANDIDATE_MAX_RATIO of their median
     and the laptop minimum profit below it.  For the user to check."""
     from normalizer import model_group_key
-    from price_samples import one_price_per_seller
+    from price_samples import one_price_per_seller, title_fingerprint
 
     ratio = float(getattr(config, "CANDIDATE_MAX_RATIO", 0.0) or 0.0)
     price = item.get("buy_now_price")
@@ -1234,6 +1264,16 @@ def laptop_candidate(
         item.get("platform"), item.get("seller_id"), item.get("seller_name")
     )
 
+    own_title = title_fingerprint(item.get("title"))
+
+    def own_copy(sample: dict[str, Any]) -> bool:
+        """The same advert on another platform (same price, same title)."""
+        return (
+            own_title is not None
+            and int(sample.get("price") or 0) == int(price)
+            and title_fingerprint(sample.get("title")) == own_title
+        )
+
     def other_prices(group: str | None, model_level: bool) -> list[int]:
         if not group:
             return []
@@ -1246,6 +1286,7 @@ def laptop_candidate(
             )
             if sample.get("item_id") != item.get("item_id")
             and (own_seller is None or sample.get("seller") != own_seller)
+            and not own_copy(sample)
         ]
         return one_price_per_seller(others, "ask") + one_price_per_seller(others, "sold")
 
@@ -1256,11 +1297,11 @@ def laptop_candidate(
     basis = "config"
     prices = other_prices(fine, False) if fine and fine != model else []
 
-    if len(prices) < 2:
+    if len(prices) < CANDIDATE_MIN_SELLERS:
         basis = "model"
         prices = other_prices(model or fine, bool(model))
 
-    if len(prices) < 2:
+    if len(prices) < CANDIDATE_MIN_SELLERS:
         return None
 
     ordered = sorted(prices)
@@ -1282,7 +1323,10 @@ def laptop_candidate(
         shipping_price=_get_shipping_price(item),
         platform_fee=_get_platform_fee(item),
     )
-    gain = median - calculate_selling_cost(median) - total_cost
+    # Profit at a realistic sale price: other sellers' ASKING median minus
+    # SOLD_PRICE_DISCOUNT (their asks are not what they will get either).
+    sale = int(median * (1 - float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)))
+    gain = sale - calculate_selling_cost(sale) - total_cost
     min_profit = platform_thresholds(item, model_key)[0]
 
     if (
