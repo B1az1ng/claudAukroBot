@@ -22,7 +22,7 @@ from contracts import (
     DealAnalysis,
     ReferencePrice,
 )
-from listing_classifier import classify_listing
+from listing_classifier import _fold_text, classify_listing
 from normalizer import GAMING_SERIES_RE, normalize_model, price_group_key
 
 
@@ -294,38 +294,69 @@ def _append_unique_flag(
         flags.append(flag)
 
 
+# A reseller or a shop (priced for profit, no haggling): very many reviews
+# (Aukro counts purchases too, so 50-200 is also an active buyer) or many
+# listings at once.
+DEALER_REVIEW_THRESHOLD = 500
+DEALER_LISTINGS_THRESHOLD = 4
+# Wording only a shop or reseller uses.  Not "faktura" or "záruka 12
+# měsíců" alone: private sellers add the original invoice and the warranty
+# that is left ("zbývá 12 měsíců záruky").
+_DEALER_TEXT_RE = re.compile(
+    r"\bodpo[cč]\w*\s+dph\b|\b(?:ne)?platc\w*\s+dph\b|\bcena\s+(?:je\s+)?(?:vcetne|bez|s)\s+dph\b|"
+    r"\bvystav\w*\s+(?:\w+\s+)?(?:fakturu|prodejni\s+doklad|doklad)\b|\bfakturacnich\s+udaj\w*|"
+    r"\bna\s+vase\s+ico\b|\bic\s*:?\s*\d{8}\b|"
+    r"\b(?:nase|nasi|zveme\s+vas\s+na|odber\s+na|osobni\s+odber\s+na|pultu)\s+prodejn\w*|"
+    r"\btyp\s+(?:produktu|zbozi)\s+repas\w*|\brepasovan\w*\s+zbozi\b|"
+    r"\b(?:trida|grade)\s+[abc]\b|\bvykupni\w*\s+cen\w*|\bvykupujeme\b|"
+    r"\bposkytuj\w*\s+(?:\w+\s+)?zaruk\w*|\bzaruk\w*\s+od\s+(?:nas|prodejce)\b|"
+    r"\bzaruk\w*\s+faktura\s+\d{4,}"
+)
+
+
 def _apply_seller_risk(
     item: dict[str, Any],
     risk_flags: list[str],
 ) -> list[str]:
-    """
-    Add a risk flag for explicitly known low seller history.
+    """Who sells: "private_seller" (known and fewer than
+    LOW_SELLER_REVIEW_THRESHOLD reviews: somebody selling their own device,
+    open to haggling) or "dealer" (DEALER_REVIEW_THRESHOLD+ reviews,
+    DEALER_LISTINGS_THRESHOLD+ listings at once or shop wording: priced for
+    profit).  Neither when it cannot be told.
 
-    seller_reviews=None means "unknown", NOT zero.
-    This matters particularly for Bazos where a numeric public seller
-    rating may not be available.
+    seller_reviews=None means "unknown", NOT zero (Bazos/Sbazar show no
+    review count).
     """
     result = list(risk_flags)
 
-    seller_reviews = item.get(
-        "seller_reviews"
-    )
-
-    if seller_reviews is None:
-        return result
-
     try:
-        reviews = int(
-            seller_reviews
+        reviews = (
+            int(item["seller_reviews"])
+            if item.get("seller_reviews") is not None
+            else None
         )
     except (TypeError, ValueError):
-        return result
+        reviews = None
 
-    if reviews < _seller_review_threshold():
-        _append_unique_flag(
-            result,
-            "low_seller_history",
+    text = _fold_text(f"{item.get('title') or ''} {item.get('description') or ''}")
+
+    try:
+        listings = database.count_seller_listings(
+            item.get("platform"), item.get("seller_id"), item.get("seller_name")
         )
+    except Exception:  # no database (tests, tools)
+        listings = 0
+
+    dealer = (
+        (reviews is not None and reviews >= DEALER_REVIEW_THRESHOLD)
+        or listings >= DEALER_LISTINGS_THRESHOLD
+        or bool(_DEALER_TEXT_RE.search(text))
+    )
+
+    if dealer:
+        _append_unique_flag(result, "dealer")
+    elif reviews is not None and reviews < _seller_review_threshold():
+        _append_unique_flag(result, "private_seller")
 
     return result
 
@@ -1151,7 +1182,7 @@ def _suspicious_price_ratio(model_key: str | None = None) -> float:
 MAX_HAGGLE_SHARE = 0.10
 # No "almost a deal" / "candidate" message for these: a firm price cannot be
 # haggled, a scam-like advert is not worth a look without real profit.
-NO_SOFT_ALERT_FLAGS = frozenset({"firm_price", "scam_risk"})
+NO_SOFT_ALERT_FLAGS = frozenset({"firm_price", "scam_risk", "dealer"})
 
 
 def _flags_of(item: dict[str, Any]) -> list[str]:

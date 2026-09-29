@@ -189,7 +189,7 @@ def test_no_soft_alerts_for_firm_price_or_scam(temp_database: Path, monkeypatch:
     analysis = engine.calculate_fixed_deal(item, reference)
 
     assert engine.near_miss_alert_price(item, analysis, reference) == 10_000
-    for flag in ("firm_price", "scam_risk"):
+    for flag in ("firm_price", "scam_risk", "dealer"):
         flagged = {**item, "risk_flags": [flag]}
         assert engine.near_miss_alert_price(flagged, analysis, reference) is None
 
@@ -299,10 +299,18 @@ def test_sold_is_not_repeated_after_a_dropped_connection(
 
 def test_risk_flags_are_readable() -> None:
     text = notifier_bot._format_risks(
-        ["scam_risk", "minor_battery_issue", "low_seller_history", "something_new"]
+        ["scam_risk", "minor_battery_issue", "private_seller", "something_new"]
     )
     assert "мошенничество" in text and "батарея" in text and "something_new" in text
-    assert "меньше 3 отзывов" in text
+    assert "частн" not in text  # shown with the seller, not as a risk
+
+
+def test_seller_kind_is_shown_with_the_seller() -> None:
+    private = notifier_bot._format_seller({"seller_name": "Jan", "seller_reviews": 0,
+                                           "risk_flags": ["private_seller"]})
+    dealer = notifier_bot._format_seller({"seller_name": "Shop", "seller_reviews": 900,
+                                          "risk_flags": ["dealer"]})
+    assert "частное лицо" in private and "перекуп/магазин" in dealer
 
 
 # ---------------------------------------------------------------------------
@@ -400,3 +408,15 @@ def test_seller_quota_defers_a_flood(temp_database: Path) -> None:
 def test_old_manual_macbook_model_price_still_counts(temp_database: Path) -> None:
     database.add_manual_price("macbook pro 14 m1 pro", "model", 30_000, 24_000)
     assert database.get_reference_price("macbook pro 14 m1 pro 16gb 512gb").market_price == 30_000
+
+
+def test_many_listings_make_a_dealer_but_bazos_id_zero_does_not(temp_database: Path) -> None:
+    for number in range(5):
+        _store(f"shop{number}", f"iPhone 13 128GB {number}", 9_000, seller_id="777")
+        _store(f"anon{number}", f"iPhone 12 64GB {number}", 5_000, seller_id="0")
+
+    shop = database.get_item(_store("shop-x", "iPhone 14 128GB", 11_000, seller_id="777"))
+    anon = database.get_item(_store("anon-x", "iPhone 14 128GB", 11_000, seller_id="0"))
+
+    assert "dealer" in engine._apply_seller_risk(shop, [])
+    assert "dealer" not in engine._apply_seller_risk(anon, [])

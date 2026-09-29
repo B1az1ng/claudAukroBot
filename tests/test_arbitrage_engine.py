@@ -679,7 +679,7 @@ def test_auction_without_bid_not_watchable() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_low_seller_history_adds_flag(
+def test_few_reviews_mark_a_private_seller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
@@ -689,19 +689,10 @@ def test_low_seller_history_adds_flag(
         raising=False,
     )
 
-    flags = (
-        arbitrage_engine._apply_seller_risk(
-            make_item(
-                seller_reviews=2
-            ),
-            [],
-        )
-    )
+    flags = arbitrage_engine._apply_seller_risk(make_item(seller_reviews=2), [])
 
-    assert (
-        "low_seller_history"
-        in flags
-    )
+    assert "private_seller" in flags
+    assert "dealer" not in flags
 
 
 def test_unknown_seller_history_does_not_fake_zero_reviews(
@@ -714,44 +705,23 @@ def test_unknown_seller_history_does_not_fake_zero_reviews(
         raising=False,
     )
 
-    flags = (
-        arbitrage_engine._apply_seller_risk(
-            make_item(
-                seller_reviews=None
-            ),
-            [],
-        )
-    )
+    flags = arbitrage_engine._apply_seller_risk(make_item(seller_reviews=None), [])
 
-    assert (
-        "low_seller_history"
-        not in flags
-    )
+    assert "private_seller" not in flags
+    assert "dealer" not in flags
 
 
-def test_established_seller_has_no_low_history_flag(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        arbitrage_engine.config,
-        "LOW_SELLER_REVIEW_THRESHOLD",
-        5,
-        raising=False,
-    )
+def test_many_reviews_or_shop_wording_mark_a_dealer() -> None:
+    assert "dealer" in arbitrage_engine._apply_seller_risk(make_item(seller_reviews=3314), [])
 
-    flags = (
-        arbitrage_engine._apply_seller_risk(
-            make_item(
-                seller_reviews=100
-            ),
-            [],
-        )
-    )
+    shop = {
+        **make_item(seller_reviews=None),
+        "description": "Záruka 12 měsíců, vystavíme fakturu s DPH.",
+    }
+    assert "dealer" in arbitrage_engine._apply_seller_risk(shop, [])
 
-    assert (
-        "low_seller_history"
-        not in flags
-    )
+    private = {**make_item(seller_reviews=None), "description": "Prodávám svůj telefon, v záruce."}
+    assert "dealer" not in arbitrage_engine._apply_seller_risk(private, [])
 
 
 # ---------------------------------------------------------------------------

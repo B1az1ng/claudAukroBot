@@ -2529,6 +2529,36 @@ def sample_seller(platform: Any, seller_id: Any, seller_name: Any) -> str | None
     return None
 
 
+def count_seller_listings(
+    platform: Any, seller_id: Any, seller_name: Any, *, days: int = 30
+) -> int:
+    """How many listings this seller had in the last ``days`` days (a
+    reseller keeps many at once; a private person sells one or two)."""
+    seller_id = str(seller_id or "").strip()
+    seller_name = str(seller_name or "").strip()
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+    # A unique account id; Bazos id 0 = every unregistered seller.  Names
+    # identify a seller only on Aukro (a login); on Bazos "Jan" is many people.
+    if seller_id.strip("0"):
+        column, value = "seller_id", seller_id
+    elif str(platform).lower() == "aukro" and seller_name:
+        column, value = "seller_name", seller_name
+    else:
+        return 0
+
+    with _connect() as conn:
+        row = conn.execute(
+            f"""
+            SELECT COUNT(*) FROM scraped_items
+            WHERE platform = ? AND last_seen_at >= ? AND {column} = ?
+            """,
+            (platform, since, value),
+        ).fetchone()
+
+    return int(row[0])
+
+
 def get_observations_for_rekey() -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute(

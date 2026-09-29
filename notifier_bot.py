@@ -214,6 +214,9 @@ def _format_risks(
         value
     )
 
+    # Who sells is shown with the seller, not as a risk.
+    flags = [flag for flag in flags if flag not in SELLER_KIND_FLAGS]
+
     if not flags:
         return "не обнаружены"
 
@@ -221,6 +224,9 @@ def _format_risks(
         _escape(_risk_label(flag))
         for flag in flags
     )
+
+
+SELLER_KIND_FLAGS = frozenset({"private_seller", "dealer", "low_seller_history"})
 
 
 RISK_LABELS: dict[str, str] = {
@@ -234,7 +240,6 @@ RISK_LABELS: dict[str, str] = {
     "untested": "не проверено продавцом",
     "cracked": "трещина",
     "non_genuine_part": "неоригинальная деталь",
-    "low_seller_history": "у продавца меньше 3 отзывов",
     "minor_battery_issue": "батарея изношена/неисправна",
     "minor_port_issue": "не работает разъём",
     "minor_key_issue": "не работает клавиша",
@@ -308,6 +313,12 @@ def _format_seller(
                 metadata
             ) + ")"
         )
+
+    flags = _risk_flags(item.get("risk_flags"))
+    if "dealer" in flags:
+        parts.append("\n🏪 перекуп/магазин — торг маловероятен")
+    elif "private_seller" in flags:
+        parts.append("\n👤 частное лицо (мало отзывов) — торг возможен")
 
     return "".join(parts)
 
