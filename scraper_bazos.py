@@ -1166,9 +1166,42 @@ def _next_known_counter(
 
 BLOCKED_COOLDOWN_SECONDS = 600.0
 
+# A page 1 that suddenly has no listings and none of the site's markers is
+# a captcha/challenge or an empty answer: pause the site this long.
+SOFT_BLOCK_COOLDOWN_SECONDS = 300.0
+
+# A realistic, complete desktop Chrome User-Agent (the reduced form real
+# Chrome sends: only the major version, "Chrome/<major>.0.0.0").
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/150.0.0.0 Safari/537.36"
+)
+
 
 class SiteBlockedError(RuntimeError):
     """Raised while Bazos keeps answering 403/429; no bypass is attempted."""
+
+
+class NetworkDownError(RuntimeError):
+    """The site could not be reached at all: DNS failure, connection
+    refused/reset, timeout (typically a dropped phone hotspot).
+
+    The scraper abandons the current search URL and the rest of the cycle;
+    the next cycle tries again.  An HTTP error answer (404, 5xx) is not a
+    network failure.
+    """
+
+
+def as_network_down(
+    exc: BaseException,
+    label: str,
+    url: str,
+) -> NetworkDownError:
+    if isinstance(exc, NetworkDownError):
+        return exc
+
+    return NetworkDownError(f"{label} unreachable while fetching {url}: {exc}")
 
 
 class BazosClient:
@@ -1176,17 +1209,23 @@ class BazosClient:
     SITE = "bazos"
     LABEL = "Bazos"
 
+    # Present on every real results page, "no results" pages included (the
+    # search box, the "Přidat inzerát" link, the card/list containers);
+    # missing on a captcha, a challenge or an empty answer.
+    PAGE_MARKERS: tuple[str, ...] = (
+        'name="hledat"',
+        "pridat-inzerat",
+        'class="inzeraty',
+        "listainzerat",
+    )
+
     def __init__(self) -> None:
         self.blocked_until = 0.0
+        # Search URLs that returned listings since the start (soft blocks).
+        self.urls_with_listings: set[str] = set()
         self.session = requests.Session(
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0 "
-                    "(Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) "
-                    "Chrome/154 Safari/537.36"
-                ),
+                "User-Agent": USER_AGENT,
                 "Accept": (
                     "text/html,"
                     "application/xhtml+xml,"
@@ -1231,11 +1270,54 @@ class BazosClient:
 
         time.sleep(delay)
 
+    def pause(self, seconds: float) -> None:
+        """Send no request to the site for ``seconds``; the cooldown is
+        shared with the other processes through the database."""
+        self.blocked_until = max(
+            self.blocked_until,
+            time.monotonic() + seconds,
+        )
+        database.block_site(self.SITE, seconds)
+
+    def check_results_page(
+        self,
+        search_url: str,
+        page: int,
+        html: str,
+        listing_count: int,
+    ) -> None:
+        """Detect a soft block on page 1 of ``search_url``.
+
+        A captcha/challenge page or an empty body comes with HTTP 200 and
+        simply parses to no listings.  When a search URL that returned
+        listings before suddenly gets such a page 1 - and the page has none
+        of PAGE_MARKERS, so an ordinary "no results" page never counts -
+        the site is paused for SOFT_BLOCK_COOLDOWN_SECONDS instead of being
+        hammered, and SiteBlockedError is raised.
+        """
+        if listing_count > 0:
+            self.urls_with_listings.add(search_url)
+            return
+
+        if page != 1 or search_url not in self.urls_with_listings:
+            return
+
+        if any(marker in html for marker in self.PAGE_MARKERS):
+            return
+
+        self.pause(SOFT_BLOCK_COOLDOWN_SECONDS)
+        raise SiteBlockedError(
+            f"{self.LABEL} returned a page without listings for {search_url} "
+            "(captcha or empty page?); pausing requests for "
+            f"{SOFT_BLOCK_COOLDOWN_SECONDS:.0f} s"
+        )
+
     def get_html(
         self,
         url: str,
     ) -> str:
         last_error: Exception | None = None
+        network_failure = False
         blocked_responses = 0
 
         # The cooldown is shared through the database: the scraper and the
@@ -1245,13 +1327,16 @@ class BazosClient:
             or database.site_cooldown_seconds(self.SITE) > 0
         ):
             raise SiteBlockedError(
-                f"{self.LABEL} cooldown after repeated HTTP 403/429; "
+                f"{self.LABEL} cooldown (HTTP 403/429 or captcha) is active; "
                 f"skipping {url}"
             )
 
         for attempt in range(
             MAX_HTTP_ATTEMPTS
         ):
+            # Waiting after the last attempt only delays the error.
+            last_attempt = attempt == MAX_HTTP_ATTEMPTS - 1
+
             try:
                 response = (
                     self.session.get(
@@ -1264,20 +1349,27 @@ class BazosClient:
 
             except RequestException as exc:
                 last_error = exc
+                network_failure = True
 
-                logger.warning(
-                    "%s network error for %s: %s",
+                # Retries are routine on a shaky connection; the final
+                # failure is reported once by the caller (NetworkDownError).
+                logger.info(
+                    "%s network error for %s (attempt %d/%d): %s",
                     self.LABEL,
                     url,
+                    attempt + 1,
+                    MAX_HTTP_ATTEMPTS,
                     exc,
                 )
 
-                self._sleep_backoff(
-                    attempt
-                )
+                if not last_attempt:
+                    self._sleep_backoff(
+                        attempt
+                    )
 
                 continue
 
+            network_failure = False
             status = response.status_code
 
             if status == 200:
@@ -1301,9 +1393,10 @@ class BazosClient:
                 if blocked_responses >= MAX_HTTP_ATTEMPTS:
                     break
 
-                self._sleep_backoff(
-                    attempt
-                )
+                if not last_attempt:
+                    self._sleep_backoff(
+                        attempt
+                    )
 
                 continue
 
@@ -1315,9 +1408,10 @@ class BazosClient:
                     url,
                 )
 
-                self._sleep_backoff(
-                    attempt
-                )
+                if not last_attempt:
+                    self._sleep_backoff(
+                        attempt
+                    )
 
                 continue
 
@@ -1340,6 +1434,13 @@ class BazosClient:
             raise SiteBlockedError(
                 f"{self.LABEL} blocked {url} with HTTP 403/429"
             )
+
+        if network_failure and last_error is not None:
+            raise as_network_down(
+                last_error,
+                self.LABEL,
+                url,
+            ) from last_error
 
         if last_error is not None:
             raise RuntimeError(
@@ -1364,15 +1465,22 @@ def _process_listings(
     *,
     stop_when_known: bool = True,
 ) -> tuple[int, bool]:
-    """Process cards of one result page.
+    """Process every card of one result page.
 
-    Returns (consecutive_known, stop).  stop=True means
-    CONSECUTIVE_KNOWN_LIMIT unchanged adverts were seen in a row, i.e. the
-    rest of the results (this and further pages) is already known.
-    The counter is carried over between pages.  stop_when_known=False
-    (deep scan) processes every card and never stops.
+    Returns (consecutive_known, stop).  stop=True means that somewhere on
+    this page CONSECUTIVE_KNOWN_LIMIT unchanged adverts were seen in a row
+    (the counter is carried over between pages), i.e. the following pages
+    are already known and are not loaded.  The rest of THIS page is still
+    processed: known adverts cost no request, and a new one further down
+    gets its detail page.  stop_when_known=False (deep scan) never stops.
+
+    SiteBlockedError / NetworkDownError end the page, but only after the
+    remaining cards were stored without details (details_fetched_at stays
+    empty, so a later scan loads their detail pages).
     """
-    for card in listings:
+    stop = False
+
+    for index, card in enumerate(listings):
         try:
             partial_item = _stable_partial_item(card)
 
@@ -1442,8 +1550,13 @@ def _process_listings(
                         )
                     )
 
-                except SiteBlockedError:
+                except (SiteBlockedError, NetworkDownError):
                     raise
+
+                except RequestException as exc:
+                    # Without internet every further advert would retry
+                    # for half a minute again: give up this page.
+                    raise as_network_down(exc, "Bazos", card.url) from exc
 
                 except Exception:
                     logger.exception(
@@ -1474,20 +1587,22 @@ def _process_listings(
 
             if (
                 stop_when_known
+                and not stop
                 and consecutive_known
                 >= CONSECUTIVE_KNOWN_LIMIT
             ):
                 logger.debug(
                     (
-                        "Stopping Bazos category after "
-                        "%d unchanged non-TOP adverts"
+                        "Bazos category: %d unchanged non-TOP adverts "
+                        "in a row, no further page"
                     ),
                     consecutive_known,
                 )
 
-                return consecutive_known, True
+                stop = True
 
-        except SiteBlockedError:
+        except (SiteBlockedError, NetworkDownError):
+            _store_partial_cards(listings[index + 1:])
             raise
 
         except Exception:
@@ -1502,7 +1617,19 @@ def _process_listings(
             # A malformed advert must not count as an old advert.
             consecutive_known = 0
 
-    return consecutive_known, False
+    return consecutive_known, stop
+
+
+def _store_partial_cards(
+    cards: list[CategoryListing],
+) -> None:
+    """Store cards without their detail page (the page was cut short)."""
+    for card in cards:
+        try:
+            database.upsert_scraped_item(_stable_partial_item(card))
+        except Exception:
+            logger.exception("Failed to store Bazos advert %s", card.url)
+
 
 BAZOS_PAGE_SIZE = 20
 
@@ -1564,9 +1691,19 @@ def next_page_url(
 # longer than MAX_PAGES (pc.bazos.cz/notebook/: ~140 TOP cards = 7 pages).
 # Counting those pages meant that no normal notebook advert was ever read.
 # So pages holding only TOP cards do not count toward the page limit (at
-# most TOP_EXTRA_PAGES of them per scan), and the page where normal adverts
-# start is remembered: later scans begin there and go back to page 1 every
+# most TOP_EXTRA_PAGES of them per scan), and the page holding the LAST TOP
+# card is remembered: later scans begin there and go back to page 1 every
 # TOP_RECHECK_EVERY scans (new TOP adverts) and on deep scans.
+#
+# The start page must show a TOP card: a start page without one means the
+# block got shorter and normal adverts may begin earlier ("TOP block moved",
+# rescan from page 1).  Remembering the first page with normal adverts
+# instead broke when the block ended exactly on a page boundary (140 TOP
+# cards = 7 full pages): that page has no TOP card, so every scan restarted
+# from page 1 and re-read the whole TOP block.
+#
+# A TOP block longer than one scan may read (max pages + TOP_EXTRA_PAGES)
+# is continued from its last page reached by the next scan.
 TOP_EXTRA_PAGES = 12
 TOP_RECHECK_EVERY = 10
 
@@ -1613,7 +1750,8 @@ def process_category(
 
     Stops at the first of:
       * CONSECUTIVE_KNOWN_LIMIT unchanged adverts in a row (already known),
-        except on deep scans (see scan_schedule);
+        except on deep scans (see scan_schedule); the page where that
+        happens is still processed to its end;
       * MAX_PAGES pages with normal adverts (FIRST_RUN_MAX_PAGES on the
         first scan after start, DEEP_RESCAN_PAGES on deep scans); TOP-only
         pages do not count, up to TOP_EXTRA_PAGES of them;
@@ -1633,86 +1771,152 @@ def process_category(
     counted_pages = 0
     fetched_pages = 0
     first_normal_page: int | None = None
+    first_normal_has_top = False
+    top_block_unfinished = False
 
-    while True:
-        fetched_pages += 1
-        logger.info(
-            "Checking Bazos: %s (page %d%s)",
-            url,
-            page,
-            ", deep scan" if deep else "",
+    try:
+        while True:
+            fetched_pages += 1
+            logger.info(
+                "Checking Bazos: %s (page %d%s)",
+                url,
+                page,
+                ", deep scan" if deep else "",
+            )
+
+            html = client.get_html(url)
+            listings = parse_category_page(html, url)
+            _check_results_page(client, category_url, page, html, len(listings))
+            fresh = [
+                card
+                for card in listings
+                if card.item_id not in seen_ids
+            ]
+            page_has_top = any(card.is_promoted for card in listings)
+
+            logger.info(
+                "Parsed %d Bazos listing(s), %d new on this page",
+                len(listings),
+                len(fresh),
+            )
+
+            if page == start_page > 1 and not page_has_top:
+                # The TOP block got shorter (or the page is past the end):
+                # normal adverts may begin on an earlier page.  Start again
+                # from page 1.
+                logger.info(
+                    "Bazos TOP block moved on %s, rescanning from page 1",
+                    category_url,
+                )
+                _normal_start_page.pop(category_url, None)
+                start_page = page = 1
+                url = category_url
+                _sleep_between_pages()
+                continue
+
+            if not fresh:
+                break
+
+            seen_ids.update(card.item_id for card in fresh)
+            has_normal = any(not card.is_promoted for card in fresh)
+
+            if has_normal and first_normal_page is None:
+                first_normal_page = page
+                first_normal_has_top = page_has_top
+
+            consecutive_known, stop = _process_listings(
+                client,
+                fresh,
+                consecutive_known,
+                stop_when_known=not deep,
+            )
+
+            if has_normal:
+                counted_pages += 1
+
+            if stop or counted_pages >= max_pages:
+                break
+
+            if fetched_pages >= max_pages + TOP_EXTRA_PAGES:
+                top_block_unfinished = first_normal_page is None and page_has_top
+                break
+
+            next_url = next_page_url(html, url, category_url, page)
+
+            if not next_url or next_url == url:
+                break
+
+            _sleep_between_pages()
+            url = next_url
+            page += 1
+    finally:
+        # What this scan learnt about the TOP block stays valid even when
+        # it was cut short (site blocked, network down).
+        _remember_start_page(
+            category_url,
+            first_normal_page=first_normal_page,
+            first_normal_has_top=first_normal_has_top,
+            last_top_page=page if top_block_unfinished else None,
         )
 
-        html = client.get_html(url)
-        listings = parse_category_page(html, url)
-        fresh = [
-            card
-            for card in listings
-            if card.item_id not in seen_ids
-        ]
+    _deep_scans.finish(category_url)
 
-        logger.info(
-            "Parsed %d Bazos listing(s), %d new on this page",
-            len(listings),
-            len(fresh),
-        )
 
-        if (
-            page == start_page > 1
-            and not any(card.is_promoted for card in listings)
-        ):
-            # The TOP block got shorter (or the page is past the end):
-            # normal adverts may begin on an earlier page.  Start again
-            # from page 1.
-            logger.info("Bazos TOP block moved on %s, rescanning from page 1", category_url)
-            _normal_start_page.pop(category_url, None)
-            start_page = page = 1
-            url = category_url
-            continue
+def _remember_start_page(
+    category_url: str,
+    *,
+    first_normal_page: int | None,
+    first_normal_has_top: bool,
+    last_top_page: int | None,
+) -> None:
+    """Where the next scan of ``category_url`` starts (see TOP_EXTRA_PAGES).
 
-        if not fresh:
-            break
-
-        seen_ids.update(card.item_id for card in fresh)
-        has_normal = any(not card.is_promoted for card in fresh)
-
-        if has_normal and first_normal_page is None:
-            first_normal_page = page
-
-        consecutive_known, stop = _process_listings(
-            client,
-            fresh,
-            consecutive_known,
-            stop_when_known=not deep,
-        )
-
-        if has_normal:
-            counted_pages += 1
-
-        if (
-            stop
-            or counted_pages >= max_pages
-            or fetched_pages >= max_pages + TOP_EXTRA_PAGES
-        ):
-            break
-
-        next_url = next_page_url(html, url, category_url, page)
-
-        if not next_url or next_url == url:
-            break
-
-        _sleep_between_pages()
-        url = next_url
-        page += 1
-
+    first_normal_page: the first page with normal adverts in this scan;
+    first_normal_has_top: whether that page also shows TOP cards;
+    last_top_page: the last page reached inside a TOP block that did not
+    end within this scan.
+    """
     if first_normal_page is not None:
-        _normal_start_page[category_url] = first_normal_page
+        # The page with the last TOP card: the first normal page itself, or
+        # the one before it (a TOP-only page) when the block ended exactly
+        # on a page boundary.
+        _normal_start_page[category_url] = (
+            first_normal_page
+            if first_normal_has_top
+            else max(1, first_normal_page - 1)
+        )
+    elif last_top_page is not None:
+        # A scan that started from page 1 again (recheck, deep scan) must
+        # not move a start page found further in back.
+        _normal_start_page[category_url] = max(
+            last_top_page,
+            _normal_start_page.get(category_url, 1),
+        )
+
+
+def _check_results_page(
+    client: Any,
+    search_url: str,
+    page: int,
+    html: str,
+    listing_count: int,
+) -> None:
+    """Soft-block check of the real clients (BazosClient/SbazarClient/
+    AukroClient.check_results_page); test fakes do not have it."""
+    check = getattr(client, "check_results_page", None)
+
+    if check is not None:
+        check(search_url, page, html, listing_count)
 
 
 def run_once(
     client: BazosClient,
 ) -> None:
-    for url in config.BAZOS_URLS:
+    for index, url in enumerate(config.BAZOS_URLS):
+        if index:
+            # Politeness: no burst of requests from one search to the next.
+            _sleep_between_pages()
+
         try:
             process_category(
                 client,
@@ -1721,6 +1925,15 @@ def run_once(
 
         except SiteBlockedError as exc:
             logger.warning("%s", exc)
+
+        except (NetworkDownError, RequestException) as exc:
+            # One line, no traceback: the connection is gone (hotspot).
+            # The other URLs would only wait for their own timeouts.
+            logger.warning(
+                "Bazos: network unavailable, retrying in the next cycle (%s)",
+                exc,
+            )
+            return
 
         except Exception:
             logger.exception(
