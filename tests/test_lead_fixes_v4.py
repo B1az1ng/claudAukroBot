@@ -298,8 +298,11 @@ def test_sold_is_not_repeated_after_a_dropped_connection(
 
 
 def test_risk_flags_are_readable() -> None:
-    text = notifier_bot._format_risks(["scam_risk", "minor_battery_issue", "something_new"])
+    text = notifier_bot._format_risks(
+        ["scam_risk", "minor_battery_issue", "low_seller_history", "something_new"]
+    )
     assert "мошенничество" in text and "батарея" in text and "something_new" in text
+    assert "меньше 3 отзывов" in text
 
 
 # ---------------------------------------------------------------------------

@@ -234,7 +234,7 @@ RISK_LABELS: dict[str, str] = {
     "untested": "не проверено продавцом",
     "cracked": "трещина",
     "non_genuine_part": "неоригинальная деталь",
-    "low_seller_reviews": "мало отзывов у продавца",
+    "low_seller_history": "у продавца меньше 3 отзывов",
     "minor_battery_issue": "батарея изношена/неисправна",
     "minor_port_issue": "не работает разъём",
     "minor_key_issue": "не работает клавиша",
