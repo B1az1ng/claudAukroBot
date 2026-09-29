@@ -1798,6 +1798,7 @@ def _seller_quota_used(item: dict[str, Any]) -> bool:
                 FROM notifications n
                 JOIN scraped_items s ON s.id = n.item_db_id
                 WHERE n.sent_at >= ?
+                  AND n.kind IN ('deal', 'near_miss', 'candidate')
                   AND s.id != ?
                   AND s.platform = ?
                   AND (
@@ -2043,7 +2044,8 @@ def _build_near_miss_message(
     asking = int(item["buy_now_price"])
     cut = 1 - target_price / asking if asking else 0.0
     model_key = str(item.get("normalized_model") or "")
-    offer = min(target_price, int(asking * 0.9) // 100 * 100)
+    # Offer a little under the target, not always 10 % off.
+    offer = max(int(asking * 0.9), target_price - max(300, int(asking * 0.03))) // 100 * 100
 
     return (
         "🤏 <b>ПОЧТИ СДЕЛКА — нужен торг</b>\n\n"

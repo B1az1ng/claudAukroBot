@@ -783,7 +783,7 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
     # "Stav baterie 78 %" ("%" is removed by normalization).
     "battery_below_80": (
         r"\b(?:baterie|baterii|battery)\s+"
-        r"(?:(?:je|na|health|kapacita|stav|zdravi)\s+){0,2}[4-7]\d\b",
+        r"(?:(?:je|na|health|kapacita|stav|zdravi)\s+){0,2}[4-7]\d\b(?!\s*(?:wh|mah|w)\b)",
     ),
 }
 

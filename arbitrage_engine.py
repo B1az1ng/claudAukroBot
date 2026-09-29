@@ -310,7 +310,8 @@ _DEALER_TEXT_RE = re.compile(
     r"\btyp\s+(?:produktu|zbozi)\s+repas\w*|\brepasovan\w*\s+zbozi\b|"
     r"\b(?:trida|grade)\s+[abc]\b|\bvykupni\w*\s+cen\w*|\bvykupujeme\b|"
     r"\bposkytuj\w*\s+(?:\w+\s+)?zaruk\w*|\bzaruk\w*\s+od\s+(?:nas|prodejce)\b|"
-    r"\bzaruk\w*\s+faktura\s+\d{4,}"
+    r"\bzaruk\w*\s+faktura\s+\d{4,}|\bjsme\s+(?:\w+\s+)?prodejn\w*|"
+    r"\bdo\s+\d+\s+dni\s+(?:\w+\s+)?moznost\s+(?:vratit|vymenit)"
 )
 
 
@@ -1319,7 +1320,11 @@ def laptop_candidate(
             and (own_seller is None or sample.get("seller") != own_seller)
             and not own_copy(sample)
         ]
-        return one_price_per_seller(others, "ask") + one_price_per_seller(others, "sold")
+        # One seller once, whether asking or sold (an ask and a sale of one
+        # seller are not two sellers).
+        return one_price_per_seller(
+            [{**sample, "kind": "any"} for sample in others], "any"
+        )
 
     # The same configuration (CPU/RAM/SSD) first: a model median mixes an
     # i5/8/128 with i7/16/512 machines.

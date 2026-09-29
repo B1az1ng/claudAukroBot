@@ -420,3 +420,18 @@ def test_many_listings_make_a_dealer_but_bazos_id_zero_does_not(temp_database: P
 
     assert "dealer" in engine._apply_seller_risk(shop, [])
     assert "dealer" not in engine._apply_seller_risk(anon, [])
+
+
+def test_shop_name_without_id_and_shop_wording_make_a_dealer(temp_database: Path) -> None:
+    for number in range(5):
+        _store(f"p{number}", f"MacBook Air M2 {number}", 11_000, seller_name="Apple Prodejna")
+    item = database.get_item(_store("px", "MacBook Air M2 16GB", 10_900, seller_name="Apple Prodejna"))
+    assert "dealer" in engine._apply_seller_risk(item, [])
+
+    shop = {"platform": "bazos", "title": "MacBook", "description": "Jsme prodejna v Praze, do 30 dní možnost vyměnit."}
+    assert "dealer" in engine._apply_seller_risk(shop, [])
+
+
+def test_battery_capacity_in_wh_is_not_a_percentage() -> None:
+    from listing_classifier import classify_listing
+    assert "battery_below_80" not in classify_listing("Lenovo LOQ RTX 5060", "Baterie: 60 Wh").risk_flags

@@ -291,6 +291,14 @@ def init_db() -> None:
                 ON scraped_items(ends_at);
 
             CREATE INDEX IF NOT EXISTS
+                idx_scraped_items_seller_id
+                ON scraped_items(platform, seller_id, last_seen_at);
+
+            CREATE INDEX IF NOT EXISTS
+                idx_scraped_items_seller_name
+                ON scraped_items(platform, seller_name, last_seen_at);
+
+            CREATE INDEX IF NOT EXISTS
                 idx_unknown_models_is_reported
                 ON unknown_models(is_reported);
 
@@ -2542,7 +2550,12 @@ def count_seller_listings(
     # identify a seller only on Aukro (a login); on Bazos "Jan" is many people.
     if seller_id.strip("0"):
         column, value = "seller_id", seller_id
-    elif str(platform).lower() == "aukro" and seller_name:
+    elif seller_name and (
+        str(platform).lower() == "aukro"
+        # "Apple Prodejna", "MacBook prodejna": a distinctive name, not "Jan".
+        or len(seller_name.split()) >= 2
+        or len(seller_name) >= 10
+    ):
         column, value = "seller_name", seller_name
     else:
         return 0
