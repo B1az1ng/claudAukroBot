@@ -213,3 +213,14 @@ def _soft_alerts_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "CANDIDATE_MAX_RATIO", 0.0, raising=False)
     monkeypatch.setattr(config, "NEAR_MISS_ALERTS", False, raising=False)
     monkeypatch.setattr(config, "SOLD_PRICE_DISCOUNT", 0.0, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fast_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No pacing between test messages and no pause left over from a test
+    that simulated a Telegram outage."""
+    import notifier_bot
+
+    monkeypatch.setattr(notifier_bot, "SEND_MIN_INTERVAL", 0.0)
+    monkeypatch.setattr(notifier_bot, "_telegram_pause_until", 0.0)
+    monkeypatch.setattr(notifier_bot, "_telegram_backoff", 0.0)

@@ -53,6 +53,7 @@ from arbitrage_engine import (
     price_group_is_specific,
 )
 from listing_classifier import classify_listing, is_bundle_title, looks_like_new_item
+from price_samples import one_price_per_seller, title_fingerprint
 from normalizer import model_group_key, normalize_model, price_group_key
 
 
@@ -297,74 +298,9 @@ def compute_max_total_cost(market_price: int, group_key: str | None = None) -> i
     return _round_down(min(by_profit, by_roi))
 
 
-def _title_fingerprint(title: Any) -> str | None:
-    """Folded title, or None when too short to identify one advert."""
-    if not isinstance(title, str):
-        return None
-
-    folded = unicodedata.normalize("NFKD", title.casefold())
-    folded = "".join(char for char in folded if not unicodedata.combining(char))
-    folded = re.sub(r"[^a-z0-9]+", " ", folded).strip()
-    return folded if len(folded) >= DUPLICATE_TITLE_MIN_LENGTH else None
-
-
-# One advert copied to several Bazos accounts, or to Bazos and Sbazar, or a
-# dealer's run of identical auctions: same title and a price within 2 %.
-DUPLICATE_TITLE_MIN_LENGTH = 20
-DUPLICATE_PRICE_TOLERANCE = 0.02
-
-
-def _one_price_per_seller(
-    samples: Iterable[dict[str, Any]],
-    kind: str,
-) -> list[int]:
-    """A dealer listing five colours at one price must count ONCE.
-
-    Live data 2026-09: one Aukro shop listed "iPhone 13 mini 512GB" five
-    times at 18 999 CZK, which alone produced a (wrong) automatic price.
-    Samples of the same seller are merged into their median.  Samples
-    with an unknown seller stay separate, except that the same advert
-    (title and price within DUPLICATE_PRICE_TOLERANCE) counts once whoever
-    posted it: 4 Bazos accounts with one "iPhone 11 Pro Max ... BATERIE
-    100% TOP" advert, 10 identical auctions of one dealer.
-    """
-    by_seller: dict[str, list[int]] = {}
-    seller_titles: dict[str, set[str]] = {}
-    units: list[tuple[int, set[str]]] = []
-
-    for sample in samples:
-        if sample.get("kind") != kind:
-            continue
-
-        price = int(sample["price"])
-        seller = sample.get("seller")
-        fingerprint = _title_fingerprint(sample.get("title"))
-
-        if seller:
-            by_seller.setdefault(str(seller), []).append(price)
-            if fingerprint:
-                seller_titles.setdefault(str(seller), set()).add(fingerprint)
-        else:
-            units.append((price, {fingerprint} if fingerprint else set()))
-
-    units += [
-        (int(statistics.median(prices)), seller_titles.get(seller, set()))
-        for seller, prices in by_seller.items()
-    ]
-
-    kept: list[tuple[int, set[str]]] = []
-
-    for price, titles in units:
-        duplicate = titles and any(
-            titles & kept_titles
-            and abs(price - kept_price)
-            <= DUPLICATE_PRICE_TOLERANCE * max(price, kept_price)
-            for kept_price, kept_titles in kept
-        )
-        if not duplicate:
-            kept.append((price, titles))
-
-    return [price for price, _ in kept]
+# Kept under the old names for callers and tests.
+_title_fingerprint = title_fingerprint
+_one_price_per_seller = one_price_per_seller
 
 
 # Model-level laptop prices pool different CPUs/RAM: a lower percentile of
@@ -431,7 +367,11 @@ def estimate_price(
 
 
 def refresh_group_price(group_key: str) -> dict[str, int] | None:
-    if not price_group_is_specific(group_key) and model_group_key(group_key) == group_key:
+    # A laptop MODEL key ("dell latitude e5470", also a specific fine group)
+    # is priced from every configuration of the model.  As a fine group it
+    # found only exact-key samples and deleted the price the hourly model
+    # refresh then created again.
+    if model_group_key(group_key) == group_key:
         return refresh_model_price(group_key)
 
     if not price_group_is_specific(group_key):
@@ -794,6 +734,34 @@ class CollectionBlocked(RuntimeError):
 _BLOCKED_ERRORS = (scraper_bazos.SiteBlockedError, scraper_aukro.SiteBlockedError)
 
 
+class CollectionFailed(RuntimeError):
+    """No site answered a query (internet down): retried after a pause."""
+
+
+# Pause after a query no site answered (hotspot without data).
+NETWORK_PAUSE_SECONDS = 120
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """DNS/connection/timeout failure rather than a bug or a changed page."""
+    try:
+        from curl_cffi.requests.exceptions import RequestException
+    except Exception:  # pragma: no cover - curl_cffi always installed
+        RequestException = ()  # type: ignore[assignment]
+
+    if RequestException and isinstance(exc, RequestException):
+        return True
+
+    text = str(exc).lower()
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError)) or any(
+        marker in text
+        for marker in (
+            "timed out", "timeout", "could not resolve", "connection",
+            "failed to connect", "network", "curl: (6)", "curl: (7)", "curl: (28)",
+        )
+    )
+
+
 def run_query(
     query: str,
     *,
@@ -818,15 +786,20 @@ def run_query(
     if sbazar_client is not None:
         sites.append(("sbazar", collect_sbazar, sbazar_client))
 
+    succeeded = 0
     for name, collect, client in sites:
         try:
             groups |= collect(client, query)
+            succeeded += 1
         except _BLOCKED_ERRORS:
             logger.warning("%s blocked while collecting %r", name, query)
             blocked.append(name)
             continue
-        except Exception:
-            logger.exception("Market collection %s failed for %r", name, query)
+        except Exception as exc:
+            if _is_network_error(exc):
+                logger.warning("Market collection %s: network error for %r: %s", name, query, exc)
+            else:
+                logger.exception("Market collection %s failed for %r", name, query)
             status = f"{name}_error"
         _sleep()
 
@@ -837,12 +810,7 @@ def run_query(
     models = model_keys_to_refresh(groups)
     for group_key in sorted(groups | models):
         try:
-            refresh = (
-                refresh_model_price
-                if group_key in models and group_key not in groups
-                else refresh_group_price
-            )
-            if refresh(group_key) is not None:
+            if refresh_group_price(group_key) is not None:
                 updated += 1
         except Exception:
             logger.exception("Price estimate failed for %s", group_key)
@@ -851,6 +819,11 @@ def run_query(
         raise CollectionBlocked(
             f"{', '.join(blocked)} blocked while collecting {query!r}"
         )
+
+    if not succeeded:
+        # No site answered (internet down): not done, retried next cycle
+        # instead of after MARKET_REFRESH_HOURS.
+        raise CollectionFailed(f"no site answered for {query!r}")
 
     database.mark_market_query(query, status, len(groups))
     logger.info(
@@ -981,7 +954,7 @@ def run_pass(bazos_client: Any, aukro_client: Any, *, only_due: bool = True) -> 
                 bazos_client=bazos_client,
                 aukro_client=aukro_client,
             )
-        except CollectionBlocked as exc:
+        except (CollectionBlocked, CollectionFailed) as exc:
             logger.warning(
                 "%s - stopping this pass; remaining queries run later", exc
             )
@@ -1096,6 +1069,14 @@ def run_forever() -> None:
                     BLOCKED_PAUSE_SECONDS // 60,
                 )
                 time.sleep(BLOCKED_PAUSE_SECONDS)
+                continue
+            except CollectionFailed as exc:
+                logger.warning(
+                    "%s; network down? market builder pauses %d s",
+                    exc,
+                    NETWORK_PAUSE_SECONDS,
+                )
+                time.sleep(NETWORK_PAUSE_SECONDS)
                 continue
             except Exception:
                 logger.exception("Market builder cycle failed")

@@ -1336,7 +1336,7 @@ _CPU_IN_KEY_RE = re.compile(
 # Gaming series: one series spans RTX 3050 ... RTX 3080 machines, so the
 # GPU (or a model code that implies it) defines the price level.
 GAMING_SERIES_RE = re.compile(
-    r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|"
+    r"\b(?:legion|loq|nitro|predator|rog|tuf|omen|victus|ideapad gaming|"
     r"katana|cyborg|raider|vector|stealth|alienware|aorus|titan|"
     r"sword|pulse|crosshair|(?:gt|gs|ge|gp)\d{2}[a-z]?)\b"
 )
@@ -1394,6 +1394,17 @@ def model_group_key(model_key: str) -> str | None:
         model = [token for token in group if not _CAPACITY_TOKEN_RE.fullmatch(token)]
         if not any(re.fullmatch(r"m[1-5]|20\d\d", token) for token in model):
             return None
+        # A Pro/Max chip comes with 16 ... 96 GB of RAM, and the RAM decides
+        # the price (a 16/512 at 24 000, the 32/1TB at 30 000): keep it.
+        if re.search(r"\bm[1-5] (?:pro|max)\b", " ".join(model)):
+            capacities = [token for token in group if _CAPACITY_TOKEN_RE.fullmatch(token)]
+            ram = None
+            if len(capacities) >= 2:
+                ram = capacities[0]
+            elif capacities and re.fullmatch(r"(?:\d|[1-8]\d|9[0-6])gb", capacities[0]):
+                ram = capacities[0]
+            if ram:
+                model.append(ram)
         return " ".join(model)
 
     head = _laptop_head(tokens)

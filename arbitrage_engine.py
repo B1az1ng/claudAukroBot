@@ -555,6 +555,30 @@ def _description_mentions_other_laptop(
     )
 
 
+_FAMILY_TITLE_RE = {
+    "iphone": re.compile(r"\bi\s?phone", re.IGNORECASE),
+    "ipad": re.compile(r"\bipad", re.IGNORECASE),
+    "airpods": re.compile(r"\bair\s*pods?", re.IGNORECASE),
+    "macbook": re.compile(r"\bmac\s?book", re.IGNORECASE),
+}
+_LAPTOP_WORD_RE = re.compile(r"\b(?:notebook\w*|laptop\w*|ntb|ultrabook)\b", re.IGNORECASE)
+
+
+def _title_names_family(title: str, key: str) -> bool:
+    """Does the title name the product family of ``key`` (its brand for a
+    Windows laptop, or the word notebook/laptop)?"""
+    family = key.split()[0]
+    pattern = _FAMILY_TITLE_RE.get(family)
+
+    if pattern is not None:
+        return bool(pattern.search(title))
+
+    return bool(
+        re.search(rf"\b{re.escape(family)}", title, re.IGNORECASE)
+        or _LAPTOP_WORD_RE.search(title)
+    )
+
+
 def _normalize_item_model(item: dict[str, Any]) -> str | None:
     """Prefer a richer model key when the detail description adds specs."""
     title = str(item.get("title") or "").strip()
@@ -575,7 +599,10 @@ def _normalize_item_model(item: dict[str, Any]) -> str | None:
         return title_key
 
     if title_key is None:
-        return combined_key
+        # The description may add specs, not the product: "JBL Flip 4 1:1"
+        # + "zvuk jako AirPods 4" is no AirPods, "Redmi Note 13" + "lepší
+        # než iPhone 13" is no iPhone.
+        return combined_key if _title_names_family(title, combined_key) else None
 
     title_parts = title_key.split()
     combined_parts = combined_key.split()
@@ -914,9 +941,16 @@ def condition_adjusted_reference(
     adjustment = assess_condition(item)
     market = reference.market_price
     max_cost = reference.max_total_cost
+    # A good condition never raises the price used for the decision: "100 %
+    # baterie, jako nový" is what the asking prices already assume, and a
+    # +3 % bonus alone turned offers into deals.  Only discounts count.
+    factor = min(adjustment.factor, 1.0)
+    # DECISION_PRICE_FACTOR: decide on a realistic sale price, not on the
+    # asking-price estimate (real sales are ~12 % lower).
+    factor *= float(getattr(config, "DECISION_PRICE_FACTOR", 1.0) or 1.0)
 
-    if not adjustment.is_neutral:
-        market = int(market * adjustment.factor) // 100 * 100
+    if factor < 1.0:
+        market = int(market * factor) // 100 * 100
 
     if getattr(reference, "source", "manual") == "auto":
         min_profit, min_roi = platform_thresholds(item, reference.model_key)
@@ -924,8 +958,8 @@ def condition_adjusted_reference(
             _max_cost_for(market, min_profit, min_roi) // 100 * 100,
             max(0, market - 100),
         )
-    elif not adjustment.is_neutral:
-        max_cost = min(max_cost, int(max_cost * adjustment.factor) // 100 * 100)
+    elif factor < 1.0:
+        max_cost = min(max_cost, int(max_cost * factor) // 100 * 100)
 
     if market == reference.market_price and max_cost == reference.max_total_cost:
         return reference
@@ -1115,6 +1149,17 @@ def _suspicious_price_ratio(model_key: str | None = None) -> float:
 
 # A haggle of more than this share of the asking price is not "almost".
 MAX_HAGGLE_SHARE = 0.10
+# No "almost a deal" / "candidate" message for these: a firm price cannot be
+# haggled, a scam-like advert is not worth a look without real profit.
+NO_SOFT_ALERT_FLAGS = frozenset({"firm_price", "scam_risk"})
+
+
+def _flags_of(item: dict[str, Any]) -> list[str]:
+    flags = item.get("risk_flags") or []
+    return [flags] if isinstance(flags, str) else list(flags)
+# Candidates need this many other sellers (2 were often one dealer's
+# cross-post plus one odd configuration).
+CANDIDATE_MIN_SELLERS = 3
 # Second-highest / second-lowest price of the other sellers above this:
 # the "model" mixes generations, no candidate.
 CANDIDATE_MAX_SPREAD = 2.0
@@ -1162,10 +1207,37 @@ def near_miss_alert_price(
     if str(item.get("platform") or "").lower() not in CLASSIFIED_PLATFORMS:
         return None
 
+    if set(_flags_of(item)) & NO_SOFT_ALERT_FLAGS:
+        return None
+
     if not near_miss.is_near_miss(analysis, item):
         return None
 
-    return haggle_target(item, reference)
+    target = haggle_target(item, reference)
+
+    if target is None:
+        return None
+
+    # Real profit at the target: sold SOLD_PRICE_DISCOUNT below the
+    # estimate.  63 "almost a deal" messages in 3 h brought ~200 CZK each.
+    minimum = int(getattr(config, "NEAR_MISS_MIN_REAL_PROFIT", 0) or 0)
+    if minimum > 0 and realistic_profit(
+        {**item, "buy_now_price": target}, reference
+    ) < minimum:
+        return None
+
+    return target
+
+
+def realistic_profit(item: dict[str, Any], reference: ReferencePrice) -> int:
+    """Profit if the device sells SOLD_PRICE_DISCOUNT below the estimate."""
+    analysis = calculate_fixed_deal(item, reference)
+    discount = float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)
+    base = condition_adjusted_reference(item, reference).market_price
+    # The decision factor already lowered the market: do not apply twice.
+    factor = float(getattr(config, "DECISION_PRICE_FACTOR", 1.0) or 1.0)
+    sale = int(base / factor * (1 - discount)) if factor > 0 else base
+    return sale - calculate_selling_cost(sale) - analysis.total_cost
 
 
 def laptop_candidate(
@@ -1176,8 +1248,8 @@ def laptop_candidate(
     (MARKET_MIN_SAMPLES sellers), but is cheap next to what 2+ OTHER sellers
     ask for the same model: at most CANDIDATE_MAX_RATIO of their median
     and the laptop minimum profit below it.  For the user to check."""
-    from market_builder import _one_price_per_seller
     from normalizer import model_group_key
+    from price_samples import one_price_per_seller, title_fingerprint
 
     ratio = float(getattr(config, "CANDIDATE_MAX_RATIO", 0.0) or 0.0)
     price = item.get("buy_now_price")
@@ -1185,28 +1257,51 @@ def laptop_candidate(
     if ratio <= 0 or price is None or not is_laptop_key(model_key):
         return None
 
-    model = model_group_key(model_key)
-    group = model or price_group_key(model_key)
-
-    if not group:
+    if set(_flags_of(item)) & NO_SOFT_ALERT_FLAGS:
         return None
 
     own_seller = database.sample_seller(
         item.get("platform"), item.get("seller_id"), item.get("seller_name")
     )
-    others = [
-        sample
-        for sample in database.get_market_samples(
-            group,
-            days=int(getattr(config, "MARKET_SAMPLE_DAYS", 30)),
-            model_level=bool(model),
-        )
-        if sample.get("item_id") != item.get("item_id")
-        and (own_seller is None or sample.get("seller") != own_seller)
-    ]
-    prices = _one_price_per_seller(others, "ask") + _one_price_per_seller(others, "sold")
 
-    if len(prices) < 2:
+    own_title = title_fingerprint(item.get("title"))
+
+    def own_copy(sample: dict[str, Any]) -> bool:
+        """The same advert on another platform (same price, same title)."""
+        return (
+            own_title is not None
+            and int(sample.get("price") or 0) == int(price)
+            and title_fingerprint(sample.get("title")) == own_title
+        )
+
+    def other_prices(group: str | None, model_level: bool) -> list[int]:
+        if not group:
+            return []
+        others = [
+            sample
+            for sample in database.get_market_samples(
+                group,
+                days=int(getattr(config, "MARKET_SAMPLE_DAYS", 30)),
+                model_level=model_level,
+            )
+            if sample.get("item_id") != item.get("item_id")
+            and (own_seller is None or sample.get("seller") != own_seller)
+            and not own_copy(sample)
+        ]
+        return one_price_per_seller(others, "ask") + one_price_per_seller(others, "sold")
+
+    # The same configuration (CPU/RAM/SSD) first: a model median mixes an
+    # i5/8/128 with i7/16/512 machines.
+    fine = price_group_key(model_key)
+    model = model_group_key(model_key)
+    basis = "config"
+    prices = other_prices(fine, False) if fine and fine != model else []
+
+    if len(prices) < CANDIDATE_MIN_SELLERS:
+        basis = "model"
+        prices = other_prices(model or fine, bool(model))
+
+    if len(prices) < CANDIDATE_MIN_SELLERS:
         return None
 
     ordered = sorted(prices)
@@ -1228,7 +1323,10 @@ def laptop_candidate(
         shipping_price=_get_shipping_price(item),
         platform_fee=_get_platform_fee(item),
     )
-    gain = median - calculate_selling_cost(median) - total_cost
+    # Profit at a realistic sale price: other sellers' ASKING median minus
+    # SOLD_PRICE_DISCOUNT (their asks are not what they will get either).
+    sale = int(median * (1 - float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)))
+    gain = sale - calculate_selling_cost(sale) - total_cost
     min_profit = platform_thresholds(item, model_key)[0]
 
     if (
@@ -1244,6 +1342,7 @@ def laptop_candidate(
         "sellers": len(prices),
         "low": min(prices),
         "high": max(prices),
+        "same_config": int(basis == "config"),
         "total_cost": total_cost,
         "gain": gain,
     }

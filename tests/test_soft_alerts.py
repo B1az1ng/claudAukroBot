@@ -87,8 +87,8 @@ def test_cheap_laptop_without_price_becomes_candidate(
 ) -> None:
     monkeypatch.setattr(config, "CANDIDATE_MAX_RATIO", 0.75, raising=False)
 
-    # Two dealers: not enough sellers for a market price.
-    for number, price in enumerate([7_500, 7_900]):
+    # Three dealers: not enough sellers for a market price.
+    for number, price in enumerate([7_500, 7_900, 8_000]):
         db_id = _store(f"d{number}", "Dell Latitude 5400 i5-8365U 16GB 256GB", price, f"dealer{number}")
         engine.process_item(database.get_item(db_id))
 
@@ -112,7 +112,7 @@ def test_cheap_laptop_without_price_becomes_candidate(
 def test_candidate_off_or_not_cheap_enough(
     temp_database: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for number, price in enumerate([7_500, 7_900]):
+    for number, price in enumerate([7_500, 7_900, 8_000]):
         _store(f"d{number}", "Dell Latitude 5400 i5-8365U 16GB 256GB", price, f"dealer{number}")
 
     item = database.get_item(
@@ -123,7 +123,7 @@ def test_candidate_off_or_not_cheap_enough(
     assert engine.laptop_candidate(item, "dell latitude 5400 i5-8265u 8gb 256gb") is None
 
     monkeypatch.setattr(config, "CANDIDATE_MAX_RATIO", 0.75, raising=False)
-    # 6 500 > 75 % of 7 700
+    # 6 500 > 75 % of 7 900
     assert engine.laptop_candidate(item, "dell latitude 5400 i5-8265u 8gb 256gb") is None
 
 

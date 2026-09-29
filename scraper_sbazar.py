@@ -7,8 +7,11 @@ that JSON is far more stable than the generated CSS class names.  The
 detail page carries a schema.org ``Product`` with the full description.
 
 Search URLs such as https://www.sbazar.cz/hledej/iphone%2013 are sorted
-newest first by default.  Like Bazos, Sbazar has no fees and no shipping
-price; the engine treats both sites the same way.
+newest first by default, but not strictly (topped and relevance-ranked
+offers are mixed in), so every loaded page is processed to its end and the
+"known in a row" rule only decides whether the next page is loaded.  Like
+Bazos, Sbazar has no fees and no shipping price; the engine treats both
+sites the same way.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 from urllib.parse import urljoin
 
+from curl_cffi.requests.exceptions import RequestException
+
 import config
 import database
 from contracts import ScrapedItem
@@ -30,10 +35,13 @@ from scan_schedule import DeepScanSchedule, deep_pages
 from scraper_bazos import (
     CONSECUTIVE_KNOWN_LIMIT,
     BazosClient,
+    NetworkDownError,
     SiteBlockedError,
+    _check_results_page,
     _needs_detail_fetch,
     _next_known_counter,
     _titles_equivalent,
+    as_network_down,
 )
 
 
@@ -54,6 +62,9 @@ _HREF_RE = re.compile(r'href="([^"]+)"')
 class SbazarClient(BazosClient):
     SITE = PLATFORM
     LABEL = "Sbazar"
+    # Every real Sbazar page (a search without results too) is an Astro
+    # page; a captcha/challenge or an empty answer is not.
+    PAGE_MARKERS = ("astro-island",)
 
 
 @dataclass(slots=True)
@@ -318,6 +329,20 @@ def _process_listings(
     *,
     stop_when_known: bool = True,
 ) -> tuple[int, bool]:
+    """Process EVERY advert of one search page.
+
+    Returns (consecutive_known, stop).  Sbazar mixes topped and
+    relevance-ranked offers into "newest first", so a new advert can sit
+    below a run of known ones on the same page: the page is never cut
+    short.  stop=True (do not load the next page) when the page ENDS with
+    CONSECUTIVE_KNOWN_LIMIT or more unchanged adverts in a row (the counter
+    is carried over between pages).  stop_when_known=False (deep scan)
+    never stops.
+
+    SiteBlockedError / NetworkDownError end the page, but only after the
+    remaining adverts were stored without details (details_fetched_at stays
+    empty, so a later scan loads their detail pages).
+    """
     # Detail pages are fetched with a pause each: the first scan of a page
     # takes minutes, so report progress instead of looking frozen.
     for position, listing in enumerate(listings, start=1):
@@ -342,8 +367,10 @@ def _process_listings(
                             config.DETAIL_REQUEST_DELAY_MAX,
                         )
                     )
-                except SiteBlockedError:
+                except (SiteBlockedError, NetworkDownError):
                     raise
+                except RequestException as exc:
+                    raise as_network_down(exc, "Sbazar", listing.url) from exc
                 except Exception:
                     logger.exception("Failed to fetch/parse Sbazar detail %s", listing.url)
 
@@ -355,24 +382,43 @@ def _process_listings(
                 ),
             )
 
-            if stop_when_known and consecutive_known >= CONSECUTIVE_KNOWN_LIMIT:
-                return consecutive_known, True
-
-        except SiteBlockedError:
+        except (SiteBlockedError, NetworkDownError):
+            _store_partial_listings(listings[position:])
             raise
         except Exception:
             logger.exception("Failed to process Sbazar advert %s", listing.url)
             consecutive_known = 0
 
-    return consecutive_known, False
+    return consecutive_known, (
+        stop_when_known and consecutive_known >= CONSECUTIVE_KNOWN_LIMIT
+    )
+
+
+def _store_partial_listings(listings: list[SbazarListing]) -> None:
+    """Store adverts without their detail page (the page was cut short)."""
+    for listing in listings:
+        try:
+            database.upsert_scraped_item(_stable_partial_item(listing))
+        except Exception:
+            logger.exception("Failed to store Sbazar advert %s", listing.url)
 
 
 _deep_scans = DeepScanSchedule()
 
 
+def _sleep_between_pages() -> None:
+    time.sleep(
+        random.uniform(
+            getattr(config, "PAGE_REQUEST_DELAY_MIN", 2.0),
+            getattr(config, "PAGE_REQUEST_DELAY_MAX", 5.0),
+        )
+    )
+
+
 def process_search(client: SbazarClient, search_url: str) -> None:
-    """Scan a search URL page by page (newest first); same stop rules as
-    the Bazos scraper, including deep scans (scan_schedule)."""
+    """Scan a search URL page by page (newest first); stop rules as in the
+    Bazos scraper (deep scans included, see scan_schedule), except that a
+    page is always processed to its end (see _process_listings)."""
     first_scan = _deep_scans.is_first(search_url)
     deep = _deep_scans.start(search_url)
     max_pages = (
@@ -389,6 +435,7 @@ def process_search(client: SbazarClient, search_url: str) -> None:
         )
         page_html = client.get_html(url)
         listings = parse_search_page(page_html)
+        _check_results_page(client, search_url, page, page_html, len(listings))
         fresh = [item for item in listings if item.item_id not in seen_ids]
         logger.info("Parsed %d Sbazar listing(s), %d new on this page", len(listings), len(fresh))
 
@@ -410,16 +457,29 @@ def process_search(client: SbazarClient, search_url: str) -> None:
         if not next_url or next_url == url:
             break
 
-        time.sleep(random.uniform(config.PAGE_REQUEST_DELAY_MIN, config.PAGE_REQUEST_DELAY_MAX))
+        _sleep_between_pages()
         url = next_url
+
+    _deep_scans.finish(search_url)
 
 
 def run_once(client: SbazarClient) -> None:
-    for url in config.SBAZAR_URLS:
+    for index, url in enumerate(config.SBAZAR_URLS):
+        if index:
+            # Politeness: no burst of requests from one search to the next.
+            _sleep_between_pages()
+
         try:
             process_search(client, url)
         except SiteBlockedError as exc:
             logger.warning("%s", exc)
+        except (NetworkDownError, RequestException) as exc:
+            # One line, no traceback: the connection is gone (hotspot).
+            logger.warning(
+                "Sbazar: network unavailable, retrying in the next cycle (%s)",
+                exc,
+            )
+            return
         except Exception:
             logger.exception("Sbazar search failed: %s", url)
 

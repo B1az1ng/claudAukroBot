@@ -267,6 +267,13 @@ class Settings:
     # message also shows the profit at a price this much lower (0 = off).
     # Information only, deals are not filtered by it.
     sold_price_discount: float = 0.12
+    # "Almost a deal" only when the profit at the haggle target, if the
+    # device sells SOLD_PRICE_DISCOUNT below the estimate, is at least this.
+    near_miss_min_real_profit: int = 1_000
+    # The market price used for DECISIONS is multiplied by this.  Asking
+    # prices are ~12 % above real sales; 0.94 keeps deals that still pay
+    # at a realistic price.  1.0 = decide on the asking-price estimate.
+    decision_price_factor: float = 1.0
 
     def validate(self) -> None:
         if not self.database_path.strip():
@@ -322,6 +329,12 @@ class Settings:
         if self.min_roi < 0:
             raise ConfigError(
                 "MIN_ROI cannot be negative"
+            )
+
+        # A share, not percent: MIN_ROI=15 would silently mean "no deals".
+        if self.min_roi > 2:
+            raise ConfigError(
+                "MIN_ROI is a share (0.15 = 15 %), not a percentage"
             )
 
         if self.low_seller_review_threshold < 0:
@@ -428,6 +441,12 @@ class Settings:
 
         if not 0 <= self.sold_price_discount < 0.5:
             raise ConfigError("SOLD_PRICE_DISCOUNT must be >= 0 and < 0.5")
+
+        if self.near_miss_min_real_profit < 0:
+            raise ConfigError("NEAR_MISS_MIN_REAL_PROFIT cannot be negative")
+
+        if not 0.7 <= self.decision_price_factor <= 1.0:
+            raise ConfigError("DECISION_PRICE_FACTOR must be between 0.7 and 1.0")
 
         if not -1 <= self.daily_summary_hour <= 23:
             raise ConfigError("DAILY_SUMMARY_HOUR must be -1 (off) or 0-23")
@@ -778,9 +797,9 @@ def load_settings() -> Settings:
             "LAPTOP_MIN_LISTING_PRICE", 3_000, int
         ),
         market_sbazar_enabled=parse_bool(
-            os.getenv("MARKET_SBAZAR_ENABLED"), True
+            os.getenv("MARKET_SBAZAR_ENABLED"), True, name="MARKET_SBAZAR_ENABLED"
         ),
-        log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True),
+        log_to_file=parse_bool(os.getenv("LOG_TO_FILE"), True, name="LOG_TO_FILE"),
         deep_rescan_minutes=parse_float(
             os.getenv("DEEP_RESCAN_MINUTES"), 60.0, name="DEEP_RESCAN_MINUTES"
         ),
@@ -790,9 +809,17 @@ def load_settings() -> Settings:
         candidate_max_ratio=parse_float(
             os.getenv("CANDIDATE_MAX_RATIO"), 0.75, name="CANDIDATE_MAX_RATIO"
         ),
-        near_miss_alerts=parse_bool(os.getenv("NEAR_MISS_ALERTS"), True),
+        near_miss_alerts=parse_bool(
+            os.getenv("NEAR_MISS_ALERTS"), True, name="NEAR_MISS_ALERTS"
+        ),
         sold_price_discount=parse_float(
             os.getenv("SOLD_PRICE_DISCOUNT"), 0.12, name="SOLD_PRICE_DISCOUNT"
+        ),
+        near_miss_min_real_profit=parse_int(
+            os.getenv("NEAR_MISS_MIN_REAL_PROFIT"), 1_000, name="NEAR_MISS_MIN_REAL_PROFIT"
+        ),
+        decision_price_factor=parse_float(
+            os.getenv("DECISION_PRICE_FACTOR"), 1.0, name="DECISION_PRICE_FACTOR"
         ),
     )
 
@@ -900,6 +927,8 @@ DEEP_RESCAN_PAGES = SETTINGS.deep_rescan_pages
 CANDIDATE_MAX_RATIO = SETTINGS.candidate_max_ratio
 NEAR_MISS_ALERTS = SETTINGS.near_miss_alerts
 SOLD_PRICE_DISCOUNT = SETTINGS.sold_price_discount
+NEAR_MISS_MIN_REAL_PROFIT = SETTINGS.near_miss_min_real_profit
+DECISION_PRICE_FACTOR = SETTINGS.decision_price_factor
 
 
 def require_telegram_config() -> None:
