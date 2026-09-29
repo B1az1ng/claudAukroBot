@@ -736,6 +736,8 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bprasklin\w*",
         # "praskanec v rohu displeje"
         r"\bpraskan\w*",
+        # "praskly na zadni strane", "prasklý na přední straně malinko"
+        r"\bpraskl\w*\s+(?:\w+\s+)?na\s+(?:zadni|predni)\s+stran\w*",
         # "prasklé zadní i přední sklo", "prasklého zadního skla"
         r"\bpraskl\w*\s+(?:(?:zadni\w*|predni\w*)\s+(?:(?:i|a)\s+(?:zadni\w*|predni\w*)\s+)?)?"
         r"(?:sklo|skla|skle|sklicko|sklicka|cock\w*|displej\w*|display|lcd|obrazovk\w*|zada)\b",
@@ -1342,6 +1344,12 @@ _MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\b" + _BROKEN + r"\s+" + _GAP + _READER_NOUN,
     ),
     # "trida B - mrtvy pixel": a dealer's class-B notebook.
+    # "par hlubsich skrabancu na displeji": scratches you can feel.
+    "deep_scratch": (
+        r"\b(?:hlubs\w*|hlubok\w*|vyrazn\w*)\s+(?:\w+\s+)?skrab\w*\s+(?:\w+\s+)?(?:na|v)\s+"
+        r"(?:displej\w*|obrazovc\w*|obrazovk\w*|skle|sklu)",
+        r"\b(?:displej|obrazovk)\w*\s+(?:\w+\s+){0,2}?(?:hlubs\w*|hlubok\w*|vyrazn\w*)\s+skrab\w*",
+    ),
     "display_pixel": (
         r"\b(?:\d\s*(?:x\s*)?)?(?:vadn\w*|mrtv\w*)\s+pixel\w*",
         # Dealer class-B notebooks: "2 whitespoty", "white spot na LCD",
@@ -1380,6 +1388,7 @@ _WORN = (
     r"blbn(?:e|ou)|zlobi)"
 )
 _PHONE_MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
+    "deep_scratch": _MINOR_DEFECT_PATTERNS["deep_scratch"],
     "battery_issue": (
         r"\b" + _BATTERY_NOUN + _NEAR_POSITIVE + _WORN,
         r"\b" + _WORN + r"\s+" + _GAP + _BATTERY_NOUN + r"\b",

@@ -241,7 +241,10 @@ RISK_LABELS: dict[str, str] = {
     "minor_webcam_issue": "не работает веб-камера",
     "minor_touchpad_issue": "дефект тачпада/сканера",
     "minor_cosmetic_crack": "трещина на корпусе",
-    "minor_display_pixel": "битый пиксель",
+    "minor_display_pixel": "битый пиксель / светлые пятна на матрице",
+    "minor_deep_scratch": "глубокие царапины на экране",
+    "minor_backlight_issue": "не работает подсветка клавиатуры",
+    "minor_reader_issue": "не работает картридер/привод",
 }
 
 

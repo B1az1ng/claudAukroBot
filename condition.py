@@ -28,6 +28,7 @@ MINOR_DEFECT_PENALTIES: dict[str, tuple[float, str]] = {
     "display_pixel": (0.05, "битый пиксель"),
     "backlight_issue": (0.05, "не работает подсветка клавиатуры"),
     "reader_issue": (0.05, "не работает картридер/привод"),
+    "deep_scratch": (0.10, "глубокие царапины на экране"),
 }
 
 # Discounts for classifier risk flags that are matched as they are (not

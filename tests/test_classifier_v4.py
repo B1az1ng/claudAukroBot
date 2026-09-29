@@ -818,3 +818,26 @@ def test_new_baterka_counts_as_replaced() -> None:
 def test_scuffs_before_a_negated_word_are_still_wear() -> None:
     adjustment = assess_condition(_iphone("Nemá až na občasné malé oděrky žádné známky používání."))
     assert any("износ" in reason for reason in adjustment.reasons), adjustment.reasons
+
+
+# Found in the replay of the user's live notifications.
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Plně funkční. Trochu prasklý na zadní straně (fotoaparát funguje).",
+        "Prasklý na přední straně malinko, ale je tam ochranné sklíčko.",
+    ],
+)
+def test_side_crack_on_phone_is_manual(description: str) -> None:
+    _check("iPhone 14 Pro Max 128GB", description, "manual_review", "cracked")
+
+
+def test_deep_display_scratches_are_a_discount() -> None:
+    _check(
+        "iPhone 15 Pro Max 256GB",
+        "Telefon má pár hlubších škrábanců na displeji, zohledněno v ceně.",
+        "accept",
+        "minor_deep_scratch",
+    )
+    result = _check("iPhone 15 Pro Max 256GB", "Bez hlubších škrábanců na displeji.", "accept")
+    assert "minor_deep_scratch" not in result.risk_flags
