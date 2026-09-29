@@ -224,3 +224,15 @@ def _fast_telegram(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(notifier_bot, "SEND_MIN_INTERVAL", 0.0)
     monkeypatch.setattr(notifier_bot, "_telegram_pause_until", 0.0)
     monkeypatch.setattr(notifier_bot, "_telegram_backoff", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _decisions_on_the_plain_market_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests compute profits from the market price itself, whatever the local
+    .env says (e.g. DECISION_PRICE_FACTOR=0.94, SUSPICIOUS_PRICE_RATIO=0.6);
+    both settings have dedicated tests that set them explicitly."""
+    import config
+
+    monkeypatch.setattr(config, "DECISION_PRICE_FACTOR", 1.0, raising=False)
+    monkeypatch.setattr(config, "SUSPICIOUS_PRICE_RATIO", 0.5, raising=False)
+    monkeypatch.setattr(config, "NEAR_MISS_MIN_REAL_PROFIT", 1_000, raising=False)
