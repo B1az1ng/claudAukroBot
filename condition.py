@@ -37,6 +37,13 @@ RISK_FLAG_PENALTIES: dict[str, tuple[float, str]] = {
     "aftermarket_display": (0.10, "заменённый экран"),
 }
 
+# Notebook-only risk-flag discounts: a missing charger costs a few hundred
+# CZK.  Phones ship without one, so no discount there.
+LAPTOP_RISK_FLAG_PENALTIES: dict[str, tuple[float, str]] = {
+    "no_charger": (0.03, "без зарядки"),
+}
+_NOT_A_LAPTOP_RE = re.compile(r"\b(?:i\s?phone|ipad|air\s*pods?)", re.IGNORECASE)
+
 # "baterie 85 %", "kondice baterie: 85%", "stav baterie 85", "battery 85%",
 # "85 % baterie", "zdraví baterie 91 %", "Maximální kapacita 84 %",
 # "BH 78 %".  A number followed by a unit is no percentage: "Paměť a
@@ -199,6 +206,12 @@ def assess_condition(item: dict[str, Any]) -> ConditionAdjustment:
         if flag in flags:
             factor -= penalty
             reasons.append(f"{label} (−{round(penalty * 100)}%)")
+
+    if not _NOT_A_LAPTOP_RE.search(f"{title} {model}"):
+        for flag, (penalty, label) in LAPTOP_RISK_FLAG_PENALTIES.items():
+            if flag in flags:
+                factor -= penalty
+                reasons.append(f"{label} (−{round(penalty * 100)}%)")
 
     factor = round(min(MAX_FACTOR, max(MIN_FACTOR, factor)), 3)
 

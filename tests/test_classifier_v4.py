@@ -675,8 +675,9 @@ def test_sale_with_swap_option_is_accepted(title: str, description: str) -> None
     [
         "Kontakt přes WA.",
         "Pište na WhatsApp.",
-        "Cena 349 €.",
-        "SSD +40 €",
+        # An amount in euros counts only with another cue (audit v5).
+        "Cena 349 €. Jsem v zahraničí.",
+        "Platba v eurech.",
         "Cena v eurech, 300 EUR.",
     ],
 )
