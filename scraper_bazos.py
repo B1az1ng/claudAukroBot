@@ -24,6 +24,12 @@ import config
 import database
 from contracts import ScrapedItem
 from scan_schedule import DeepScanSchedule, deep_pages
+from scraper_common import (
+    FailedDetails,
+    NotFoundError,
+    body_snippet,
+    retry_after_seconds,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -40,8 +46,12 @@ BAZOS_ITEM_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A price: digits with optional thousands separators (space, nbsp, dot),
+# optionally followed by a decimal part (",50", ",-") that is ignored.
+_PRICE_NUMBER = r"\d{1,3}(?:[\s\u00a0\u202f.]\d{3})+(?!\d)|\d+"
+
 PRICE_RE = re.compile(
-    r"(?P<number>\d[\d\s\u00a0\u202f.]*)"
+    rf"(?P<number>{_PRICE_NUMBER})(?:,(?:\d{{1,2}}|-{{1,2}}))?"
     r"\s*(?:Kč|CZK)\b",
     re.IGNORECASE,
 )
@@ -129,29 +139,24 @@ def parse_czk_price(text: str) -> int | None:
     ):
         return None
 
-    if re.search(
-        r"\bzdarma\b",
-        normalized,
-        re.IGNORECASE,
-    ):
-        return 0
-
     match = PRICE_RE.search(normalized)
 
     if match is None:
-        if re.fullmatch(
-            r"\d[\d\s.]*",
+        # "12 500 Kč, doprava zdarma" is a price; only a bare "Zdarma" is 0.
+        if re.search(
+            r"\bzdarma\b",
             normalized,
+            re.IGNORECASE,
         ):
-            digits = re.sub(
-                r"\D",
-                "",
-                normalized,
-            )
+            return 0
 
-            return int(digits) if digits else None
+        match = re.fullmatch(
+            rf"(?P<number>{_PRICE_NUMBER})(?:,(?:\d{{1,2}}|-{{1,2}}))?",
+            normalized,
+        )
 
-        return None
+        if match is None:
+            return None
 
     digits = re.sub(
         r"\D",
@@ -1170,13 +1175,10 @@ BLOCKED_COOLDOWN_SECONDS = 600.0
 # a captcha/challenge or an empty answer: pause the site this long.
 SOFT_BLOCK_COOLDOWN_SECONDS = 300.0
 
-# A realistic, complete desktop Chrome User-Agent (the reduced form real
-# Chrome sends: only the major version, "Chrome/<major>.0.0.0").
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/150.0.0.0 Safari/537.36"
-)
+# curl_cffi browser impersonation: TLS/HTTP2 fingerprint, User-Agent and
+# the other default headers of the latest Chrome it supports, consistent
+# with each other (a hand-written UA over curl's TLS fingerprint is not).
+IMPERSONATE = "chrome"
 
 
 class SiteBlockedError(RuntimeError):
@@ -1221,17 +1223,11 @@ class BazosClient:
 
     def __init__(self) -> None:
         self.blocked_until = 0.0
-        # Search URLs that returned listings since the start (soft blocks).
-        self.urls_with_listings: set[str] = set()
+        # Final URL (after redirects) of the last page fetched.
+        self.last_final_url: str | None = None
         self.session = requests.Session(
+            impersonate=IMPERSONATE,
             headers={
-                "User-Agent": USER_AGENT,
-                "Accept": (
-                    "text/html,"
-                    "application/xhtml+xml,"
-                    "application/xml;q=0.9,"
-                    "*/*;q=0.8"
-                ),
                 "Accept-Language": (
                     "cs-CZ,cs;q=0.9,en;q=0.7"
                 ),
@@ -1289,22 +1285,26 @@ class BazosClient:
         """Detect a soft block on page 1 of ``search_url``.
 
         A captcha/challenge page or an empty body comes with HTTP 200 and
-        simply parses to no listings.  When a search URL that returned
-        listings before suddenly gets such a page 1 - and the page has none
-        of PAGE_MARKERS, so an ordinary "no results" page never counts -
+        simply parses to no listings.  A page 1 without listings and
+        without any of PAGE_MARKERS (every real page, "no results" ones
+        included, has them) is such a page - also right after a restart:
         the site is paused for SOFT_BLOCK_COOLDOWN_SECONDS instead of being
-        hammered, and SiteBlockedError is raised.
+        hammered, and SiteBlockedError is raised (so a deep scan is not
+        counted as done).
         """
-        if listing_count > 0:
-            self.urls_with_listings.add(search_url)
-            return
-
-        if page != 1 or search_url not in self.urls_with_listings:
+        if listing_count > 0 or page != 1:
             return
 
         if any(marker in html for marker in self.PAGE_MARKERS):
             return
 
+        logger.warning(
+            "%s page without listings or page markers: final URL %s, "
+            "body starts: %s",
+            self.LABEL,
+            self.last_final_url or search_url,
+            body_snippet(html),
+        )
         self.pause(SOFT_BLOCK_COOLDOWN_SECONDS)
         raise SiteBlockedError(
             f"{self.LABEL} returned a page without listings for {search_url} "
@@ -1318,7 +1318,6 @@ class BazosClient:
     ) -> str:
         last_error: Exception | None = None
         network_failure = False
-        blocked_responses = 0
 
         # The cooldown is shared through the database: the scraper and the
         # market builder back off together.
@@ -1373,32 +1372,35 @@ class BazosClient:
             status = response.status_code
 
             if status == 200:
+                self.last_final_url = str(getattr(response, "url", "") or url)
                 return response.text
 
             if status in {
                 403,
                 429,
             }:
-                blocked_responses += 1
-                logger.warning(
-                    (
-                        "%s returned HTTP %d for %s. "
-                        "Backing off; no bypass attempted."
-                    ),
+                # Retrying a block only makes it worse: pause at once.
+                cooldown = retry_after_seconds(
+                    response, BLOCKED_COOLDOWN_SECONDS
+                )
+                self.pause(cooldown)
+                logger.error(
+                    "%s returned HTTP %d for %s; pausing all requests "
+                    "for %.0f s. CAPTCHA/access controls are not bypassed.",
                     self.LABEL,
                     status,
                     url,
+                    cooldown,
+                )
+                raise SiteBlockedError(
+                    f"{self.LABEL} blocked {url} with HTTP {status}"
                 )
 
-                if blocked_responses >= MAX_HTTP_ATTEMPTS:
-                    break
-
-                if not last_attempt:
-                    self._sleep_backoff(
-                        attempt
-                    )
-
-                continue
+            if status in {404, 410}:
+                raise NotFoundError(
+                    f"{self.LABEL} returned HTTP "
+                    f"{status} for {url}"
+                )
 
             if 500 <= status < 600:
                 logger.warning(
@@ -1418,21 +1420,6 @@ class BazosClient:
             raise RuntimeError(
                 f"{self.LABEL} returned HTTP "
                 f"{status} for {url}"
-            )
-
-        if blocked_responses >= MAX_HTTP_ATTEMPTS:
-            self.blocked_until = (
-                time.monotonic() + BLOCKED_COOLDOWN_SECONDS
-            )
-            database.block_site(self.SITE, BLOCKED_COOLDOWN_SECONDS)
-            logger.error(
-                "%s keeps answering 403/429; pausing all requests "
-                "for %.0f s. CAPTCHA/access controls are not bypassed.",
-                self.LABEL,
-                BLOCKED_COOLDOWN_SECONDS,
-            )
-            raise SiteBlockedError(
-                f"{self.LABEL} blocked {url} with HTTP 403/429"
             )
 
         if network_failure and last_error is not None:
@@ -1510,7 +1497,7 @@ def _process_listings(
             if _needs_detail_fetch(
                 db_id,
                 is_new=is_new,
-            ):
+            ) and not _failed_details.should_skip(card.item_id):
                 try:
                     detail_html = (
                         client.get_html(
@@ -1557,6 +1544,12 @@ def _process_listings(
                     # Without internet every further advert would retry
                     # for half a minute again: give up this page.
                     raise as_network_down(exc, "Bazos", card.url) from exc
+
+                except NotFoundError as exc:
+                    _failed_details.remember(card.item_id)
+                    logger.warning(
+                        "%s; not retried for 24 h", exc
+                    )
 
                 except Exception:
                     logger.exception(
@@ -1708,6 +1701,7 @@ TOP_EXTRA_PAGES = 12
 TOP_RECHECK_EVERY = 10
 
 _deep_scans = DeepScanSchedule()
+_failed_details = FailedDetails()
 _normal_start_page: dict[str, int] = {}
 _scan_counter: dict[str, int] = {}
 
@@ -1784,7 +1778,22 @@ def process_category(
                 ", deep scan" if deep else "",
             )
 
-            html = client.get_html(url)
+            try:
+                html = client.get_html(url)
+            except NotFoundError as exc:
+                if page == 1:
+                    raise
+                if page == start_page:
+                    # The remembered TOP start page is gone: from page 1.
+                    _normal_start_page.pop(category_url, None)
+                    start_page = page = 1
+                    url = category_url
+                    _sleep_between_pages()
+                    continue
+                # Past the last page of results: a normal end.
+                logger.info("%s; end of results", exc)
+                break
+
             listings = parse_category_page(html, url)
             _check_results_page(client, category_url, page, html, len(listings))
             fresh = [
@@ -1912,6 +1921,8 @@ def _check_results_page(
 def run_once(
     client: BazosClient,
 ) -> None:
+    _deep_scans.begin_cycle(config.BAZOS_URLS)
+
     for index, url in enumerate(config.BAZOS_URLS):
         if index:
             # Politeness: no burst of requests from one search to the next.

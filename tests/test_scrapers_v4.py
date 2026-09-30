@@ -762,12 +762,15 @@ def test_bazos_no_results_page_or_unknown_url_is_not_a_soft_block(
     client.session = _PageSession({BASE: _bazos_page([], None)})
     scraper_bazos.process_category(client, BASE)
 
-    # A URL that never had listings.
+    assert database.site_cooldown_seconds("bazos") == 0
+
+    # A captcha is a soft block even for a URL that never had listings
+    # (after a restart nothing is known yet).
     other = "https://pc.bazos.cz/notebook/"
     client.session = _PageSession({other: CAPTCHA})
-    scraper_bazos.process_category(client, other)
-
-    assert database.site_cooldown_seconds("bazos") == 0
+    with pytest.raises(scraper_bazos.SiteBlockedError):
+        scraper_bazos.process_category(client, other)
+    assert scraper_bazos._deep_scans.is_first(other)
 
 
 def test_sbazar_captcha_page_pauses_sbazar(
@@ -790,7 +793,6 @@ def test_aukro_soft_block_check(temp_database: Path) -> None:
     client = scraper_aukro.AukroClient()
     url = "https://aukro.cz/mobilni-telefony"
 
-    client.check_results_page(url, 1, "<html></html>", 0)  # never had listings
     client.check_results_page(url, 1, "<html>...</html>", 12)
     client.check_results_page(url, 2, CAPTCHA, 0)  # not page 1
     client.check_results_page(url, 1, '<script id="ng-state">{}</script>', 0)  # real page
@@ -830,17 +832,20 @@ def test_run_once_pauses_between_urls(
     assert events == ["u1", "pause", "u2", "pause", "u3"]
 
 
-@pytest.mark.parametrize("module", [scraper_bazos, scraper_aukro])
-def test_user_agent_is_a_complete_desktop_chrome(module: Any) -> None:
-    import re
-
-    agent = module.USER_AGENT
-    assert re.fullmatch(
-        r"Mozilla/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit/537\.36 "
-        r"\(KHTML, like Gecko\) Chrome/\d{3}\.0\.0\.0 Safari/537\.36",
-        agent,
-    )
-    assert "Chrome/154" not in agent
+@pytest.mark.parametrize(
+    "client_cls",
+    [scraper_bazos.BazosClient, scraper_aukro.AukroClient, scraper_sbazar.SbazarClient],
+)
+def test_session_impersonates_chrome_without_a_hand_written_user_agent(
+    client_cls: Any,
+) -> None:
+    # A hand-written Chrome UA over curl's TLS fingerprint looked like a bot.
+    client = client_cls()
+    try:
+        assert client.session.impersonate == "chrome"
+        assert "User-Agent" not in client.session.headers
+    finally:
+        client.close()
 
 
 # ---------------------------------------------------------------------------

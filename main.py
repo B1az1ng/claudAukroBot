@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import signal
@@ -260,6 +261,10 @@ def _child_environment(
 
     env["PYTHONUNBUFFERED"] = "1"
 
+    # Czech text in logs must never fail under a cp1251 console/redirect.
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
     # Not required by current children, but useful for future logging
     # without changing how they are launched.
     env["MARKET_ARBITRAGE_PROCESS"] = (
@@ -267,6 +272,155 @@ def _child_environment(
     )
 
     return env
+
+
+# ---------------------------------------------------------------------------
+# Single instance, children die with the supervisor
+# ---------------------------------------------------------------------------
+
+EXIT_ALREADY_RUNNING = 3
+
+_instance_lock: Any = None
+
+
+def instance_lock_path() -> Path:
+    """Lock file next to the database (children run in BASE_DIR)."""
+    database_path = Path(config.DATABASE_PATH)
+
+    if not database_path.is_absolute():
+        database_path = BASE_DIR / database_path
+
+    return database_path.with_name(database_path.name + ".lock")
+
+
+def acquire_instance_lock(path: Path) -> Any:
+    """Open ``path`` holding an exclusive lock; None if another supervisor
+    holds it.  The OS releases the lock when this process dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+
+    return handle
+
+
+class _KillOnCloseJob:
+    """Windows: a Job object that kills its processes when the supervisor
+    dies (its handle is closed by the OS), so killing only main.py does
+    not leave the services running."""
+
+    def __init__(self) -> None:
+        from ctypes import wintypes
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+        )
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = (
+            wintypes.HANDLE, wintypes.HANDLE,
+        )
+        self._kernel32 = kernel32
+
+        job = kernel32.CreateJobObjectW(None, None)
+
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        info = _Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        self._job = job
+
+    def assign(self, process: subprocess.Popen[Any]) -> None:
+        handle = getattr(process, "_handle", None)
+
+        if handle is None or not self._kernel32.AssignProcessToJobObject(
+            self._job, int(handle),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+_job: _KillOnCloseJob | None = None
+_job_failed = False
+
+
+def _bind_child_to_supervisor(process: subprocess.Popen[Any]) -> None:
+    """Make a Windows child die with the supervisor (best effort)."""
+    global _job, _job_failed
+
+    if os.name != "nt" or _job_failed:
+        return
+
+    try:
+        if _job is None:
+            _job = _KillOnCloseJob()
+        _job.assign(process)
+    except Exception:
+        _job_failed = True
+        supervisor_logger.warning(
+            "Could not tie child processes to the supervisor; if main.py "
+            "is killed, stop the python processes by hand",
+            exc_info=True,
+        )
+
+
+def _die_with_parent() -> None:
+    """Linux (preexec_fn): SIGTERM this child when the supervisor dies."""
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _popen_platform_kwargs() -> dict[str, Any]:
+    if sys.platform.startswith("linux"):
+        return {"preexec_fn": _die_with_parent}
+
+    return {}
 
 
 def start_process(
@@ -314,6 +468,7 @@ def start_process(
                 state
             ),
             shell=False,
+            **_popen_platform_kwargs(),
         )
 
     except (
@@ -333,6 +488,7 @@ def start_process(
         return False
 
     state.process = process
+    _bind_child_to_supervisor(process)
 
     state.last_start_monotonic = (
         time.monotonic()
@@ -814,6 +970,29 @@ def main() -> None:
     supervisor_logger.info(
         "Market arbitrage supervisor starting"
     )
+
+    global _instance_lock
+
+    lock_path = instance_lock_path()
+
+    try:
+        _instance_lock = acquire_instance_lock(lock_path)
+    except OSError:
+        supervisor_logger.warning(
+            "Cannot create lock file %s; single-instance check skipped",
+            lock_path,
+            exc_info=True,
+        )
+        _instance_lock = True
+
+    if _instance_lock is None:
+        supervisor_logger.error(
+            "Another main.py is already running for this database "
+            "(lock file %s is held). Not starting a second copy: stop the "
+            "running one first (or its python processes).",
+            lock_path,
+        )
+        sys.exit(EXIT_ALREADY_RUNNING)
 
     install_signal_handlers()
 

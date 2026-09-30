@@ -28,6 +28,12 @@ import config
 import database
 from contracts import ListingMode, ScrapedItem
 from scan_schedule import DeepScanSchedule, deep_pages
+from scraper_common import (
+    FailedDetails,
+    NotFoundError,
+    body_snippet,
+    retry_after_seconds,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -2217,13 +2223,9 @@ BLOCKED_COOLDOWN_SECONDS = 600.0
 # a captcha/challenge or an empty answer: pause the site this long.
 SOFT_BLOCK_COOLDOWN_SECONDS = 300.0
 
-# A realistic, complete desktop Chrome User-Agent (the reduced form real
-# Chrome sends: only the major version, "Chrome/<major>.0.0.0").
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/150.0.0.0 Safari/537.36"
-)
+# curl_cffi browser impersonation: TLS/HTTP2 fingerprint, User-Agent and
+# default headers of the latest Chrome it supports, consistent together.
+IMPERSONATE = "chrome"
 
 
 class SiteBlockedError(RuntimeError):
@@ -2259,16 +2261,12 @@ class AukroClient:
 
     def __init__(self) -> None:
         self.blocked_until = 0.0
-        # Search URLs that returned listings since the start (soft blocks).
-        self.urls_with_listings: set[str] = set()
+        # Final URL (after redirects) of the last page fetched.
+        self.last_final_url: str | None = None
         self.session = requests.Session(
             timeout=config.HTTP_TIMEOUT,
+            impersonate=IMPERSONATE,
             headers={
-                "User-Agent": USER_AGENT,
-                "Accept": (
-                    "text/html,application/xhtml+xml,"
-                    "application/xml;q=0.9,*/*;q=0.8"
-                ),
                 "Accept-Language": "cs,en;q=0.8",
             },
         )
@@ -2306,21 +2304,25 @@ class AukroClient:
         """Detect a soft block on page 1 of ``search_url``.
 
         A captcha/challenge page or an empty body comes with HTTP 200 and
-        simply parses to no listings.  When a search URL that returned
-        listings before suddenly gets such a page 1 - and the page has none
-        of PAGE_MARKERS, so an ordinary "no results" page never counts -
+        simply parses to no listings.  A page 1 without listings and
+        without any of PAGE_MARKERS (every real page, "no results" ones
+        included, has them) is such a page - also right after a restart:
         Aukro is paused for SOFT_BLOCK_COOLDOWN_SECONDS instead of being
-        hammered, and SiteBlockedError is raised.
+        hammered, and SiteBlockedError is raised (so a deep scan is not
+        counted as done).
         """
-        if listing_count > 0:
-            self.urls_with_listings.add(search_url)
-            return
-
-        if page != 1 or search_url not in self.urls_with_listings:
+        if listing_count > 0 or page != 1:
             return
 
         if any(marker in html for marker in self.PAGE_MARKERS):
             return
+
+        logger.warning(
+            "Aukro page without listings or page markers: final URL %s, "
+            "body starts: %s",
+            self.last_final_url or search_url,
+            body_snippet(html),
+        )
 
         self.pause(SOFT_BLOCK_COOLDOWN_SECONDS)
         raise SiteBlockedError(
@@ -2335,7 +2337,6 @@ class AukroClient:
     ) -> str:
         last_error: Exception | None = None
         network_failure = False
-        blocked_responses = 0
 
         # The cooldown is shared through the database: the scraper, the
         # market builder and the auction watcher all back off together.
@@ -2381,25 +2382,30 @@ class AukroClient:
             status = response.status_code
 
             if status == 200:
+                self.last_final_url = str(getattr(response, "url", "") or url)
                 return response.text
 
             if status in {403, 429}:
-                blocked_responses += 1
-                logger.warning(
-                    (
-                        "Aukro returned HTTP %d for %s. "
-                        "Backing off; no bypass attempted."
-                    ),
+                # Retrying a block only makes it worse: pause at once.
+                cooldown = retry_after_seconds(
+                    response, BLOCKED_COOLDOWN_SECONDS
+                )
+                self.pause(cooldown)
+                logger.error(
+                    "Aukro returned HTTP %d for %s; pausing all requests "
+                    "for %.0f s. CAPTCHA/access controls are not bypassed.",
                     status,
                     url,
+                    cooldown,
+                )
+                raise SiteBlockedError(
+                    f"Aukro blocked {url} with HTTP {status}"
                 )
 
-                if blocked_responses >= MAX_HTTP_ATTEMPTS:
-                    break
-
-                if not last_attempt:
-                    self._sleep_backoff(attempt)
-                continue
+            if status in {404, 410}:
+                raise NotFoundError(
+                    f"Aukro returned HTTP {status} for {url}"
+                )
 
             if 500 <= status < 600:
                 logger.warning(
@@ -2414,20 +2420,6 @@ class AukroClient:
 
             raise RuntimeError(
                 f"Aukro returned HTTP {status} for {url}"
-            )
-
-        if blocked_responses >= MAX_HTTP_ATTEMPTS:
-            self.blocked_until = (
-                time.monotonic() + BLOCKED_COOLDOWN_SECONDS
-            )
-            database.block_site("aukro", BLOCKED_COOLDOWN_SECONDS)
-            logger.error(
-                "Aukro keeps answering 403/429; pausing all requests "
-                "for %.0f s. CAPTCHA/access controls are not bypassed.",
-                BLOCKED_COOLDOWN_SECONDS,
-            )
-            raise SiteBlockedError(
-                f"Aukro blocked {url} with HTTP 403/429"
             )
 
         if network_failure and last_error is not None:
@@ -2699,7 +2691,7 @@ def _process_listings(
             if _should_fetch_detail(
                 card,
                 result,
-            ):
+            ) and not _failed_details.should_skip(card.item_id):
                 try:
                     detail_html = client.get_html(
                         card.url
@@ -2738,6 +2730,10 @@ def _process_listings(
                     # Without internet every further offer would retry for
                     # half a minute again: give up this page.
                     raise _as_network_down(exc, card.url) from exc
+
+                except NotFoundError as exc:
+                    _failed_details.remember(card.item_id)
+                    logger.warning("%s; not retried for 24 h", exc)
 
                 except Exception:
                     logger.exception(
@@ -2936,6 +2932,7 @@ def canonicalize_query_url(url: str) -> str:
 
 
 _deep_scans = DeepScanSchedule()
+_failed_details = FailedDetails()
 
 
 def _max_pages_for(category_url: str) -> int:
@@ -2983,7 +2980,15 @@ def process_category(
             ", deep scan" if deep else "",
         )
 
-        html = client.get_html(url)
+        try:
+            html = client.get_html(url)
+        except NotFoundError as exc:
+            if page == 1:
+                raise
+            # Past the last page of results: a normal end.
+            logger.info("%s; end of results", exc)
+            break
+
         listings = parse_category_page(html)
         check = getattr(client, "check_results_page", None)
 
@@ -3031,6 +3036,8 @@ def process_category(
 def run_once(
     client: AukroClient,
 ) -> None:
+    _deep_scans.begin_cycle(config.AUKRO_URLS)
+
     for index, url in enumerate(config.AUKRO_URLS):
         if index:
             # Politeness: no burst of requests from one search to the next.

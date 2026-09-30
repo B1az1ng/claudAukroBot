@@ -43,6 +43,7 @@ from scraper_bazos import (
     _titles_equivalent,
     as_network_down,
 )
+from scraper_common import FailedDetails, NotFoundError
 
 
 logger = logging.getLogger(__name__)
@@ -355,7 +356,9 @@ def _process_listings(
             is_new = bool(result["is_new"])
             fetched_detail = False
 
-            if _needs_detail_fetch(db_id, is_new=is_new):
+            if _needs_detail_fetch(
+                db_id, is_new=is_new
+            ) and not _failed_details.should_skip(listing.item_id):
                 try:
                     detail = parse_detail_page(client.get_html(listing.url))
                     complete = database.upsert_scraped_item(build_item(listing, detail))
@@ -371,6 +374,9 @@ def _process_listings(
                     raise
                 except RequestException as exc:
                     raise as_network_down(exc, "Sbazar", listing.url) from exc
+                except NotFoundError as exc:
+                    _failed_details.remember(listing.item_id)
+                    logger.warning("%s; not retried for 24 h", exc)
                 except Exception:
                     logger.exception("Failed to fetch/parse Sbazar detail %s", listing.url)
 
@@ -404,6 +410,7 @@ def _store_partial_listings(listings: list[SbazarListing]) -> None:
 
 
 _deep_scans = DeepScanSchedule()
+_failed_details = FailedDetails()
 
 
 def _sleep_between_pages() -> None:
@@ -433,7 +440,15 @@ def process_search(client: SbazarClient, search_url: str) -> None:
             "Checking Sbazar: %s (page %d/%d%s)",
             url, page, max_pages, ", deep scan" if deep else "",
         )
-        page_html = client.get_html(url)
+        try:
+            page_html = client.get_html(url)
+        except NotFoundError as exc:
+            if page == 1:
+                raise
+            # Sbazar answers a page past the last one with 404.
+            logger.info("%s; end of results", exc)
+            break
+
         listings = parse_search_page(page_html)
         _check_results_page(client, search_url, page, page_html, len(listings))
         fresh = [item for item in listings if item.item_id not in seen_ids]
@@ -464,6 +479,8 @@ def process_search(client: SbazarClient, search_url: str) -> None:
 
 
 def run_once(client: SbazarClient) -> None:
+    _deep_scans.begin_cycle(config.SBAZAR_URLS)
+
     for index, url in enumerate(config.SBAZAR_URLS):
         if index:
             # Politeness: no burst of requests from one search to the next.
