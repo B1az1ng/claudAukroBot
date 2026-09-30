@@ -381,3 +381,14 @@ def test_minimum_price_applies_to_buy_now_of_auction(
     )
     engine.process_item(database.get_item(int(result["db_id"])))  # type: ignore[arg-type]
     assert database.get_item(int(result["db_id"]))["status"] != "candidate_ready"  # type: ignore[index]
+
+
+def test_sealed_wording_from_real_scams():
+    from arbitrage_engine import _SEALED_TEXT_RE
+    for text in (
+        "prodavam zcela novy apple iphone 18 pro max v neotevrenem originalnim baleni",
+        "novy ipad pro 13 m5, neotevreny, nikdy neaktivovany",
+        "neporusena tovarni pecet",
+    ):
+        assert _SEALED_TEXT_RE.search(text)
+    assert not _SEALED_TEXT_RE.search("pouzivany, stav jako novy, baterie 90 %")

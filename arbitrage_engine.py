@@ -1749,7 +1749,11 @@ def _unknown_model_should_request_price(
 # of the used price it is nearly always a scam (a sealed "iPhone" at 48 %).
 # Genuinely cheap USED devices are not affected.
 SEALED_MAX_MARKET_SHARE = 0.8
-_SEALED_TEXT_RE = re.compile(r"\b(?:nerozbal\w*|nevybal\w*|zapecet\w*)")
+_SEALED_TEXT_RE = re.compile(
+    r"\b(?:nerozbal\w*|nevybal\w*|zapecet\w*|neotevren\w*|"
+    r"neporusen\w*\s+(?:\w+\s+)?pecet\w*|nikdy\s+neaktivovan\w*|"
+    r"(?:zcela|uplne|uplne)\s+nov\w*)"
+)
 
 
 def _sealed_far_below_market(
