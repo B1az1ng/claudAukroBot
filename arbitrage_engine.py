@@ -22,7 +22,16 @@ from contracts import (
     DealAnalysis,
     ReferencePrice,
 )
-from listing_classifier import _fold_text, classify_listing
+from listing_classifier import (
+    _EUR_PRICE_RE,
+    _SCAM_STRONG_PATTERNS,
+    _SCAM_WEAK_PATTERNS,
+    _find_matching_patterns,
+    _fold_text,
+    _matches_any,
+    classify_listing,
+    looks_like_new_item,
+)
 from normalizer import GAMING_SERIES_RE, normalize_model, price_group_key
 
 
@@ -315,6 +324,29 @@ _DEALER_TEXT_RE = re.compile(
 )
 
 
+# "platba pouze předem (na účet)": on Aukro the buyer pays through Aukro
+# with buyer protection, so prepayment alone is no scam cue there.
+_PREPAYMENT_RE = re.compile(
+    r"\b(?:(?:jen|pouze|jenom|vyhradne)\s+(?:(?:po|na)\s+)?)?"
+    r"(?:platb\w*|zaplacen\w*)\s+(?:(?:jen|pouze|jenom|vyhradne)\s+)?"
+    r"(?:(?:na\s+ucet|prevodem)\s+)?predem\b"
+)
+
+
+def _scam_without_prepayment(item: dict[str, Any]) -> bool:
+    """The classifier's scam test on the text with prepayment removed."""
+    title = str(item.get("title") or "")
+    description = str(item.get("description") or "")
+    text = _PREPAYMENT_RE.sub(
+        " ", " ".join(part for part in (_fold_text(title), _fold_text(description)) if part)
+    )
+    return bool(
+        _matches_any(text, _SCAM_STRONG_PATTERNS)
+        or _EUR_PRICE_RE.search(f"{title} {description}")
+        or len(_find_matching_patterns(text, _SCAM_WEAK_PATTERNS)) >= 2
+    )
+
+
 def _apply_seller_risk(
     item: dict[str, Any],
     risk_flags: list[str],
@@ -329,6 +361,13 @@ def _apply_seller_risk(
     review count).
     """
     result = list(risk_flags)
+
+    if (
+        "scam_risk" in result
+        and str(item.get("platform") or "").lower() == "aukro"
+        and not _scam_without_prepayment(item)
+    ):
+        result.remove("scam_risk")
 
     try:
         reviews = (
@@ -1371,6 +1410,8 @@ def laptop_candidate(
         or gain < min_profit
         # Far below everyone else: a broken, locked or fake one.
         or total_cost < _suspicious_price_ratio() * median
+        # A placeholder price ("500" for a 9 300 CZK laptop) is never real.
+        or int(price) < MIN_PLAUSIBLE_PRICE_RATIO * median
     ):
         return None
 
@@ -1704,6 +1745,25 @@ def _unknown_model_should_request_price(
 # ---------------------------------------------------------------------------
 
 
+# A new/sealed device sells ABOVE the used market; offered below this share
+# of the used price it is nearly always a scam (a sealed "iPhone" at 48 %).
+# Genuinely cheap USED devices are not affected.
+SEALED_MAX_MARKET_SHARE = 0.8
+_SEALED_TEXT_RE = re.compile(r"\b(?:nerozbal\w*|nevybal\w*|zapecet\w*)")
+
+
+def _sealed_far_below_market(
+    item: dict[str, Any],
+    analysis: DealAnalysis,
+    reference: ReferencePrice,
+) -> bool:
+    title = str(item.get("title") or "")
+    new = looks_like_new_item(title, item.get("condition")) or bool(
+        _SEALED_TEXT_RE.search(_fold_text(str(item.get("description") or "")[:600]))
+    )
+    return new and analysis.total_cost < SEALED_MAX_MARKET_SHARE * reference.market_price
+
+
 def process_item(
     item: dict[str, Any],
 ) -> None:
@@ -1819,9 +1879,13 @@ def process_item(
     if reference is None:
         # Without a known market price the listing price is the only
         # signal, so the MIN_LISTING_PRICE gate applies here.
-        if _fixed_below_minimum(item, model_key) and not _has_auction(item):
-            database.update_item_status(db_id, "ignored")
-            return
+        if _fixed_below_minimum(item, model_key):
+            if not _has_auction(item):
+                database.update_item_status(db_id, "ignored")
+                return
+            # The auction may still be worth a price, the Buy-now price
+            # below the minimum is not (no candidate from it).
+            item = {**item, "buy_now_price": None}
 
         database.register_unknown_model(
             model_key,
@@ -1868,6 +1932,26 @@ def process_item(
             item,
             reference,
         )
+
+        if analysis.is_interesting and _sealed_far_below_market(
+            item, analysis, reference
+        ):
+            database.save_classification(
+                db_id,
+                list(classification.risk_flags),
+                "Nový/nerozbalený výrazně pod cenou použitého "
+                f"({analysis.total_cost} < {int(SEALED_MAX_MARKET_SHARE * 100)} % "
+                f"z {reference.market_price}): podezření na podvod.",
+            )
+            database.update_item_status(
+                db_id,
+                "manual_review" if _worth_manual_review(item) else "ignored",
+            )
+            logger.info(
+                "Item %d not announced: sealed/new at %d vs used market %d",
+                db_id, analysis.total_cost, reference.market_price,
+            )
+            return
 
         if analysis.is_interesting:
             database.update_item_status(

@@ -490,12 +490,22 @@ def prepare_deal(
         ),
     )
 
+    # Recorded BEFORE the send now (reserve), removed again when the send
+    # failed before delivery.
     monkeypatch.setattr(
         notifier_bot.database,
-        "record_notification",
-        lambda *args: (
-            notifications.append(args)
-        ),
+        "reserve_notification",
+        lambda *args, **kwargs: notifications.append(args) or True,
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "delete_notification",
+        lambda *args: notifications.remove(args[:3]),
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "set_notification_message_id",
+        lambda *args: None,
     )
 
     monkeypatch.setattr(
@@ -631,12 +641,22 @@ def test_manual_review_send_success(
 
     statuses: list[str] = []
 
+    # Recorded BEFORE the send now (reserve), removed again when the send
+    # failed before delivery.
     monkeypatch.setattr(
         notifier_bot.database,
-        "record_notification",
-        lambda *args: (
-            recorded.append(args)
-        ),
+        "reserve_notification",
+        lambda *args, **kwargs: recorded.append(args) or True,
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "delete_notification",
+        lambda *args: recorded.remove(args[:3]),
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "set_notification_message_id",
+        lambda *args: None,
     )
 
     monkeypatch.setattr(
@@ -707,12 +727,22 @@ def test_auction_outbox_send_success(
 
     sent_outbox: list[int] = []
 
+    # Recorded BEFORE the send now (reserve), removed again when the send
+    # failed before delivery.
     monkeypatch.setattr(
         notifier_bot.database,
-        "record_notification",
-        lambda *args: (
-            recorded.append(args)
-        ),
+        "reserve_notification",
+        lambda *args, **kwargs: recorded.append(args) or True,
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "delete_notification",
+        lambda *args: recorded.remove(args[:3]),
+    )
+    monkeypatch.setattr(
+        notifier_bot.database,
+        "set_notification_message_id",
+        lambda *args: None,
     )
 
     monkeypatch.setattr(
