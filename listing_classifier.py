@@ -88,6 +88,10 @@ _DEVICE_MARKERS: tuple[str, ...] = (
     r"precision|vostro|inspiron|xps|elitebook|probook|omen|victus|legion|ideapad|"
     r"vivobook|zenbook|rog|tuf|travelmate|extensa|aspire|nitro|predator|alienware)\b",
     r"\bsurface\s+(?:laptop|book)\b",
+    # "Mac Book", Fujitsu LifeBook, Toshiba, Sony VAIO, Packard Bell
+    # ("P.BELL 15,6\" HD/i3").
+    r"\bmac\s+book\b|\b(?:fujitsu|lifebook|toshiba|satellite|dynabook|vaio|"
+    r"packard\s*bell)\b|\bp\.\s?bell\b",
 )
 
 
@@ -264,9 +268,10 @@ _DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
 # is caught by _PART_AT_START_RE).
 _PART_ANYWHERE_RE = re.compile(
     r"\b(?:zakladni|matricni|logick\w*)\s+desk\w*|\bmotherboard\b|"
-    r"\blogic\s*board\b|\bpalmrest\b|\blcd\s+panel\b|"
+    r"\blogic\s*board\b|(?<!\bpraskly )(?<!\bprasknuty )(?<!\bposkozeny )(?<!\bodreny )\bpalmrest\b|\blcd\s+panel\b|"
     r"\bdisplej\w*\s+modul\w*|\bflex\s+kabel\w*|"
-    r"(?<!\bnove )(?<!\bnovy )(?<!\bnova )(?<!\bvymenene )(?<!\bvymeneny )\bsasi\b|"
+    r"(?<!\bnove )(?<!\bnovy )(?<!\bnova )(?<!\bvymenene )(?<!\bvymeneny )"
+    r"(?<!\bkovove )(?<!\bhlinikove )(?<!\bplastove )\bsasi\b|"
     r"\bhousing\b|\bbezel\w*|"
     r"\bface\s*id\s+modul\w*|\bna\s+(?:soucast\w*|nd)\b|"
     # "iPhone 15 Pro Max 256GB bez displeje": an incomplete device
@@ -350,7 +355,11 @@ _AIRPODS_PIECE_DESCRIPTION_RE = re.compile(
 # "Dell Latitude 5420 5430 6320 6330 klávesnice" (a keyboard for several
 # models; "... CZ klávesnice" is the layout of a notebook for sale).
 _PART_TITLE_EXTRA_RE = re.compile(
-    r"\bdily\b"
+    r"\bdi(?:e)?ly\b"
+    # "DELL Latitude 7300 5300 US podsvícená klávesnice": a keyboard for
+    # two models; "klávesnice pro/na/do Dell ..." names what it fits.
+    r"|\b\d{3,5}\s+\d{3,5}\s+(?:[^\s\d]+\s+){0,3}klavesnice\s*$"
+    r"|^\W*(?:(?:nova|originalni|orig|podsvicena|us|cz|sk|uk)\s+){0,3}klavesnice\s+(?:pro|na|do)\b"
     r"|(?<!\+ )\b(?:spodni|horni|vrchni)\s+(?:kryt|vana|plast)\b"
     r"|(?<!\bcz )(?<!\bsk )(?<!\bus )(?<!\buk )(?<!\ben )(?<!\bde )(?<!\bceska )"
     r"(?<!\bnova )(?<!\bpodsvicena )(?<!\bslovenska )(?<!\banglicka )(?<!\bamericka )"
@@ -489,6 +498,13 @@ _NEGATED_REPLICA_RE = re.compile(
 )
 
 
+# "Nová baterie iPhone 15 PRO MAX 256GB": a battery for sale names no
+# storage, so this is a phone with a new battery.
+_NEW_BATTERY_PHONE_TITLE_RE = re.compile(
+    r"^(?:nova|novou|nove)\s+baterie\s+(?:apple\s+)?(?:iphone|ipad)\b.*\b\d+\s*(?:gb|tb)\b"
+)
+
+
 def _is_accessory_only(
     title: str,
     description: str,
@@ -502,7 +518,7 @@ def _is_accessory_only(
     if _matches_any(
         title,
         _ACCESSORY_PREFIX_PATTERNS,
-    ):
+    ) and not _NEW_BATTERY_PHONE_TITLE_RE.search(title):
         return True
 
     if _matches_any(
@@ -534,16 +550,16 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
     r"\bicloud\s+blokovany\b",
     r"\bzamceny\s+icloud\b",
     # Adjectives only: "zablokovany", not the nouns "blokovani"/"prihlaseni".
-    r"\bicloud\w*\s+(?:je\s+)?(?:zamcen|blokovan|zablokovan|prihlasen)"
+    r"\bicloud\w*\s+(?:je\s+)?(?:u?zamcen|blokovan|zablokovan|prihlasen)"
     r"(?!i)\w*",
-    r"\b(?:zamcen|blokovan|zablokovan|prihlasen)(?!i)\w*\s+"
+    r"\b(?:u?zamcen|blokovan|zablokovan|prihlasen)(?!i)\w*\s+"
     r"(?:(?:na|v|ve|do)\s+)?icloud",
     r"\baktivacn\w*\s+zam(?:ek|k\w*)",
     # Apple ID of somebody else: "Neznám heslo k Apple ID", "zapomenuté
     # Apple ID", "zamčený na Apple ID".
     r"\b(?:neznam|nevim|nezname|zapomnel\w*|zapomenut\w*)\s+(?:\w+\s+){0,2}?"
     r"(?:apple\s*id|icloud)",
-    r"\b(?:zamcen|zamknut|blokovan|zablokovan|prihlasen|bloknut|locknut)(?!i)\w*\s+"
+    r"\b(?:u?zamcen|zamknut|blokovan|zablokovan|prihlasen|bloknut|locknut)(?!i)\w*\s+"
     r"(?:(?:na|v|ve|do|k|ke|pod)\s+)?(?:(?:cizi\w*|predchoz\w*|puvodn\w*|jin\w*)\s+)?"
     r"apple\s*id",
     r"\bapple\s*id\s+(?:je\s+)?(?:zamcen|zablokovan|blokovan|neznam)\w*",
@@ -559,7 +575,11 @@ _ICLOUD_LOCK_PATTERNS: tuple[str, ...] = (
     r"\b(?:zamknut|bloknut|locknut|prihlasen)(?!i)\w*\s+(?:(?:na|v|ve|do|k|ke)\s+)?icloud",
     r"\bicloud\w*\s+(?:je\s+)?(?:zamknut|bloknut|locknut)\w*",
     r"\b(?:icloud|apple\s*id)\w*\s+(?:\w+\s+){0,3}?predchoz\w*\s+majitel\w*",
-    r"\bnelze\s+(?:\w+\s+)?odhlasit\b",
+    r"\b(?:nelze|nejde|nemohu|nemuzu|neviem)\s+(?:\w+\s+)?odhlasit\b",
+    # "přihlášen neznámý iCloud účet", "je na něm proveden bypass".
+    r"\bprihlasen(?!i)\w*\s+(?:\w+\s+){0,2}icloud",
+    # "MDM bypass" is a management profile (the MDM check below).
+    r"(?<!\bmdm )\bbypass\w*",
     # Stolen/blocked by the operator.  "kontrola IMEI je blokována
     # captchou" is a web form, not the phone.
     r"\bimei\s+(?:je\s+)?(?:blokovan\w*|zablokovan\w*|na\s+blacklist\w*|v\s+blacklist\w*)\b"
@@ -581,7 +601,7 @@ _PHONE_ONLY_LOCK_PATTERNS: tuple[str, ...] = (
 # "bez iCloud locku", "neni icloud lock", "MDM free", "bez MDM" describe a
 # clean device. They are removed before lock detection.
 _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
-    r"\b(?:bez|neni|nema|zadny|zadna|zadne|no|not|non)\s+"
+    r"\b(?:bez|neni|nie\s+je|nema|zadny|zadna|zadne|no|not|non)\s+"
     r"(?:(?:na|v|ve)\s+)?"
     r"(?:icloud\w*|activation|aktivacn\w*|mdm|bios\w*|remote\s+management|"
     r"blacklist\w*)"
@@ -590,8 +610,8 @@ _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
     r"\b(?:bez|neni|nema|zadn[yaeo]\w*)\s+(?:\w+\s+)?(?:zamk\w*|zamek|blokac\w*|blokovani|"
     r"lock\w*|uzamcen\w*)\s+(?:(?:na|v|ve)\s+)?(?:icloud\w*|apple\s*id)",
     # "neni zablokovany na iCloud", "nikdy nebyl zamceny".
-    r"\b(?:neni|nejsou|nebyl\w*|nikdy|nebud\w*)\s+(?:(?:nikdy|nebyl\w*)\s+)?"
-    r"(?:blokovan\w*|zablokovan\w*|zamcen\w*|zamknut\w*|prihlasen\w*)"
+    r"\b(?:neni|nejsou|nie\s+je|nie\s+su|nebyl\w*|nikdy|nebud\w*)\s+(?:(?:nikdy|nebyl\w*)\s+)?"
+    r"(?:blokovan\w*|zablokovan\w*|u?zamcen\w*|zamknut\w*|prihlasen\w*)"
     r"(?:\s+(?:(?:na|v|ve|k|do|pod)\s+)?(?:icloud\w*|apple\s*id))?",
     # "nikdy nebyl na blacklistu"
     r"\b(?:neni|nebyl\w*|nikdy)\s+(?:(?:nikdy|nebyl\w*)\s+)?(?:na|v)\s+blacklist\w*",
@@ -604,11 +624,12 @@ _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
     r"\b(?:kontrol\w*|overeni|check\w*)\s+(?:\w+\s+)?imei\s+(?:je\s+)?(?:\w+\s+)?"
     r"(?:blokovan|zablokovan)\w*",
     # "nikdy nebyl na iCloudu zablokovan"
-    r"\b(?:neni|nebyl\w*|nikdy)\s+(?:(?:nikdy|nebyl\w*)\s+)?(?:(?:na|v|ve)\s+)?"
+    r"\b(?:bez|neni|nebyl\w*|nikdy)\s+(?:\w+\s+)?bypass\w*",
+    r"\b(?:neni|nie\s+je|nebyl\w*|nikdy)\s+(?:(?:nikdy|nebyl\w*)\s+)?(?:(?:na|v|ve)\s+)?"
     r"icloud\w*\s+(?:blokovan|zablokovan|zamcen|zamknut|bloknut)\w*",
     # "bez firemniho MDM", "MDM odstraneno", "BIOS bez hesla",
     # "heslo do BIOSu odstraneno".
-    r"\bbez\s+\w+\s+(?:mdm|bios\w*)\b",
+    r"\bbez\s+(?:\w+\s+){1,2}?(?:mdm|bios\w*)\b",
     r"\b(?:mdm|bios\w*)\s+(?:je\s+)?(?:odstranen\w*|odebran\w*|smazan\w*|"
     r"zrusen\w*|bez\s+hesl\w*)",
     r"\b(?:odstranen\w*|odebran\w*|smazan\w*|zrusen\w*)\s+(?:\w+\s+)?(?:mdm|bios\w*)",
@@ -645,7 +666,7 @@ _NEGATED_LOCK_PATTERNS: tuple[str, ...] = (
 # that go to manual review below.
 _TITLE_LOCK_RE = re.compile(
     r"\b(?:icloud\w*|blacklist\w*|locked|"
-    r"(?:(?:za)?blokovan|zamcen|zamknut|bloknut|locknut)(?!i)\w*)\b"
+    r"(?:(?:za)?blokovan|u?zamcen|zamknut|bloknut|locknut)(?!i)\w*)\b"
 )
 
 # "iPhone 12 blokovaný na O2" (carrier lock) and "SIM lock" are removed
@@ -677,7 +698,9 @@ _BIOS_LOCK_PATTERNS: tuple[str, ...] = (
     r"\bheslo\s+do\s+biosu\b",
     r"\bzamceny\s+bios\b",
     r"\b(?:za)?blokovan\w*\s+bios\w*",
-    r"\bbios\w*\s+(?:je\s+)?(?:zamcen|blokovan|zablokovan|zaheslovan)\w*",
+    r"\bbios\w*\s+(?:(?:je|jsou)\s+)?(?:u?zamcen|blokovan|zablokovan|zaheslovan)\w*",
+    # "notebook má bios lock" (never "bios unlock")
+    r"\bbios\s+lock\w*",
     r"\bzaheslovan\w*\s+bios\w*",
     r"\bheslo\s+(?:na|v|ve|do)\s+bios\w*",
     r"\bbios\w*\s+(?:\w+\s+){0,3}?(?:heslo|password)\b",
@@ -693,7 +716,10 @@ _BIOS_LOCK_PATTERNS: tuple[str, ...] = (
 
 # A failed part: "nefunkční", "nefunguje", "nejde" ("nejde o repas" = it is
 # not a refurbished unit, no failure).
-_FAIL = r"(?:nefunguje|nefunguji|nefunkcni|nejde(?!\s+o\b)|nejdou|vadn\w*)"
+_FAIL = (
+    r"(?:nefunguje|nefunguji|nefunkcni|nejde(?!\s+o\b)|nejdou|vadn\w*|"
+    r"(?:neni|nie\s+je)\s+funkcn\w*)"
+)
 
 # Non-genuine parts.  A third-party DISPLAY on an iPhone/iPad is a price
 # discount (aftermarket_display); a third-party laptop battery is normal.
@@ -723,7 +749,7 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bnezkouseno\b",
         r"\bneotestovano\b",
         r"\bfunkcnost\s+neznama\b",
-        r"\bnetestovano\b",
+        r"\bnetestovan\w*",
     ),
     "no_warranty": (
         r"\bbez\s+zaruky\b",
@@ -731,6 +757,10 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
     "no_charger": (
         r"\bbez\s+nabijecky\b",
         r"\bbez\s+adapteru\b",
+        # "bez napáječe", "bez nabíjecího adaptéru", "nabíječka není součástí"
+        r"\bbez\s+(?:\w+\s+)?(?:nabijec\w*|napajec\w*|adapter\w*|zdroj\w*|nabijack\w*)\b",
+        r"\b(?:nabijeck\w*|napajec\w*|adapter\w*|zdroj\w*|nabijack\w*)\s+(?:neni|nie\s+je)\s+"
+        r"(?:\w+\s+)?soucast\w*",
     ),
     "cracked": (
         r"\bprasklin\w*",
@@ -798,7 +828,7 @@ _BATTERY_INFO_FLAGS = frozenset({"service_battery", "battery_below_80"})
 
 # A damage noun (any case) as the first item after a negator.
 _DMG_STEM = (
-    r"(?:prask\w*|rozbit\w*|vytop\w*|polit\w*|po\s+vode|ve?\s+vod[eyu]\b|do\s+vody\b|"
+    r"(?:(?:po|na)?prask\w*|rozbit\w*|vytop\w*|polit\w*|z?oxid\w*|po\s+vode|ve?\s+vod[eyu]\b|do\s+vody\b|"
     r"zatek\w*|zatec\w*|pruh\w*|pixel\w*|burn\s*-?\s*in|vypal\w*|vad\w*|zavad\w*|"
     r"sim\s*-?\s*lock\w*|skrab\w*|oder\w*|odren\w*|flek\w*|skvrn\w*|car[ayu]?\b|carek\b|"
     r"cark\w*|lin(?:ek|ky|ka|ku)\b|promack\w*|dulk\w*|dulek\b|otlak\w*|deformac\w*|"
@@ -859,11 +889,20 @@ _BENIGN_DAMAGE_PATTERNS: tuple[str, ...] = (
     r"\b(?:0|nula|zero)\s+(?:\w+\s+)?" + _DMG_STEM,
     # A crack of the screen PROTECTOR: "prasklina na obrázku se týká pouze
     # ochranné fólie", "na tvrzeném sklu malá prasklinka".
-    r"\bprask\w*\s+(?:(?!displej|display|lcd|obrazovk|zad)[^\s.]+\s+){0,6}?"
+    r"\b(?:po|na)?prask\w*\s+(?:(?!displej|display|lcd|obrazovk|zad)[^\s.]+\s+){0,6}?"
     r"(?:ochrann\w*|tvrzen\w*)\s+(?:sklo|skla|skle|sklu|sklick\w*|folie|folii|fol\w*)",
     r"\b(?:ochrann\w*|tvrzen\w*)\s+(?:sklo|skla|skle|sklu|sklick\w*|folie|folii)\s+"
     r"(?:(?!displej|display|lcd|obrazovk)[^\s.]+\s+){0,4}?(?:prask\w*|rozbit\w*)",
     r"\bprask\w*\s+(?:\w+\s+)?ochrank\w*",
+    # A cracked phone case ("praskly obal", "kryt je popraskany") - not the
+    # phone's own back ("zadni kryt je popraskany").
+    r"\b(?:po|na)?prask\w*\s+(?:\w+\s+)?(?:obal\w*|pouzdr\w*|nabijeck\w*|kabel\w*|"
+    r"(?<!zadni )(?<!spodni )(?<!horni )(?<!vrchni )kryt(?:u|em)?\b)",
+    # "Nové ochranné sklo, staré bylo prasklé": the old protector.
+    r"\bstar[eaoy]\w*\s+(?:byl[aoy]?\s+)?prask\w*",
+    # "Prasklý není"
+    r"\b(?:po|na)?prask\w*\s+(?:neni|nejsou|nie\s+je)\b",
+    r"(?<!zadni )(?<!spodni )(?<!horni )(?<!vrchni )\b(?:obal\w*|pouzdr\w*|nabijeck\w*|kabel\w*|kryt(?:u|em)?)\s+(?:je\s+)?(?:\w+\s+)?(?:po|na)?prask\w*",
     r"\bochrank\w*\s+(?:je\s+)?(?:\w+\s+)?prask\w*",
     r"\brozbit\w*\s+(?:obal|kryt|krabic\w*|krabick\w*|pouzdro|"
     r"nabijeck\w*|kabel|adapter)",
@@ -886,7 +925,7 @@ _BENIGN_DAMAGE_PATTERNS: tuple[str, ...] = (
     r"sotva\s+viditeln\w*)\s+(?:(?:svetl|tmav|bil|sed)\w*\s+)?(?:white\s*-?\s*spot\w*|"
     r"whitespot\w*|skvrn\w*|flicek\w*|tecka|tecky)",
     # "neni blokovany na operatora", "bez zámku operátora", "Simlock: ne".
-    r"\b(?:neni|nebyl\w*|nikdy|bez)\s+(?:\w+\s+)?(?:za)?(?:blokovan|zamcen)\w*"
+    r"\b(?:neni|nie\s+je|nie\s+su|nebol\w*|nebyl\w*|nikdy|bez)\s+(?:\w+\s+)?(?:za)?(?:blokovan|u?zamcen)\w*"
     r"\s+" + _CARRIER_TARGET,
     r"\b(?:bez|neni|nema|zadn[yaeo]\w*)\s+(?:\w+\s+)?zam(?:ek|ku|kem|k\w*)\s+(?:(?:na|od)\s+)?"
     r"(?:operator\w*|sit\w*)",
@@ -948,11 +987,14 @@ _SCAM_STRONG_PATTERNS: tuple[str, ...] = (
     # Prices in euros on a Czech listing: "cena v eurech" ("349 €" is read
     # from the raw text, see _EUR_PRICE_RE).
     r"\b(?:cena|ceny|cenu)\s+(?:je\s+)?v\s+eur\w*",
-    r"\b\d+\s*(?:eur|euro|eura)\b",
+    r"\b(?:platb\w*|plati\w*|zaplat\w*|uhrad\w*)\s+(?:\w+\s+)?(?:v|ve)\s+eur\w*",
     r"\b(?:jen|pouze|vyhradne)\s+(?:(?:pres|na)\s+)?(?:sms|whats\s*app|telegram)\b",
 )
-# "349 €", "SSD +40 €", "€ 300" - "€" does not survive _fold_text.
+# "349 €", "SSD +40 €", "€ 300" - "€" does not survive _fold_text.  An
+# amount in euros is a weak cue only ("původní cena 279 Eur", "+50 €
+# upgrade" are ordinary): a scam risk with another cue.
 _EUR_PRICE_RE = re.compile(r"\d\s*€|€\s*\d")
+_EUR_AMOUNT_RE = re.compile(r"\b\d+\s*(?:eur|euro|eura)\b")
 
 # Weak cues by kind; two cues of DIFFERENT kinds make a scam risk ("pište
 # e-mail nebo SMS" is one kind, not two).
@@ -1038,7 +1080,7 @@ _PHONE_BODY_DAMAGE_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\b(?:zadni|predni)\s+(?:stran\w*|sklo|kryt\w*|cast\w*)\s+(?:je\s+)?"
         r"(?:(?!nejsou|neni|ne\b|nikdy|nebyl|a\b|i\b)\w+\s+)?"
         r"(?:poskozen\w*|praskl\w*|rozbit\w*)",
-        r"\bchybi\s+(?:\w+\s+)?(?:sklicko|sklicka|sklo|cocka|cocky|kryt\s+kamer\w*|"
+        r"\bchybi\s+(?:\w+\s+){0,2}?(?:sklicko|sklicka|sklo|cocka|cocky|kryt\s+kamer\w*|"
         r"zadni\s+kryt)",
     ),
 }
@@ -1071,7 +1113,7 @@ _MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
     # (a notebook webcam is a minor defect, removed before this check).
     "camera_issue": (
         r"\b(?:nefunkcni|nefunguje|nefunguji|nejde(?!\s+o\b)|vadn\w*|rozbit\w*|mrtv\w*|"
-        r"blbn(?:e|ou)|zlobi)\s+"
+        r"blbn(?:e|ou)|zlobi)\s+(?:(?:trochu|obcas|nekdy|uz|mi)\s+)?"
         r"(?:(?:zadni|predni|hlavni|sirokouhl\w*|ultra\w*|tele\w*)\s+)?"
         r"(?:kamer\w*|fotoapar\w*|fotak\w*|objektiv\w*|cocka|cocky)\b",
         r"\b(?:kamer\w*|fotoapar\w*|fotak\w*|objektiv\w*)\s+(?:(?:zadni|predni)\s+)?"
@@ -1155,6 +1197,9 @@ _MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
     "charging_issue": (
         r"\bnenabiji\b",
         r"\bnejde\s+nabit\b",
+        # "blbne kabelové nabíjení", "nabíjení zlobí"
+        r"\b(?:blbn(?:e|ou)|zlobi|nefunguje|nejde)\s+(?:\w+\s+)?nabijeni\b",
+        r"\bnabijeni\s+(?:\w+\s+)?(?:blbne|zlobi)\b",
     ),
     "wifi_issue": (
         r"\bwifi\s+nefunguje\b",
@@ -1165,6 +1210,12 @@ _MANUAL_FUNCTIONAL_DEFECT_PATTERNS: dict[
         r"\b(?:reproduktor|mikrofon|sluchatko)\s+nefunguje\b",
         r"\bnefunguje\s+(?:reproduktor|mikrofon|sluchatko)\b",
         r"\bnefunkcni\s+(?:reproduktor|mikrofon|sluchatko)\b",
+        # "nefunkční levý reproduktor", "jedno sluchátko nehraje",
+        # "pravé sluchátko přestalo hrát"
+        r"\b" + _FAIL + r"\s+(?:\w+\s+)?(?:reproduktor|mikrofon|sluchatko)\w*",
+        r"\b(?:sluchatk\w*|reproduktor\w*)\s+(?:je\s+)?(?:\w+\s+)?"
+        r"(?:nehraj\w*|prestal\w*\s+hrat|nefunkcni|nefunguje)",
+        r"\b(?:nehraj\w*|prestal\w*\s+hrat)\s+(?:\w+\s+)?sluchatk\w*",
         # AirPods: "nefunguje ANC", "potlačení hluku nefunguje"
         r"\b" + _FAIL + r"\s+(?:\w+\s+)?(?:anc|potlaceni\s+(?:okolniho\s+)?hluku|"
         r"noise\s+cancel\w*|transparent\w*|rezim\s+pruchodnosti|pruchodnost\w*)\b",
@@ -1212,6 +1263,16 @@ _NON_DEVICE_FAILURE_PATTERNS: tuple[str, ...] = (
     r"(?:nefunkcni|nefunguje|vadn\w*)",
     # "uvedeny mobilni kontakt nefunguje": the seller's phone number.
     r"\b(?:kontakt|telefonni\s+cislo|cislo|telefon\s+na\s+mne)\s+nefunguje\b",
+)
+
+
+# iPhone/iPad damage (read after the benign wording is removed).
+_PHONE_CRACK_RE = re.compile(r"\b(?:po|na)?prask\w*")
+_PHONE_DAMAGED_SCREEN_RE = re.compile(
+    r"\bposkozen\w*\s+(?:\w+\s+)?(?:displej\w*|display\w*|lcd|obrazovk\w*|sklo|skla|sklem)\b"
+    # not "chrání obrazovku před poškozením"
+    r"|\b(?:displej\w*|display\w*|lcd|obrazovk\w*|sklo)\s+(?:je\s+)?(?:(?!pred|proti|bez)\w+\s+)?"
+    r"poskozen(?!im\b)\w*"
 )
 
 
@@ -1292,6 +1353,9 @@ _MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
     "battery_issue": (
         r"\b" + _BATTERY_NOUN + _NEAR + _BROKEN,
         r"\b" + _BROKEN + r"\s+" + _GAP + _BATTERY_NOUN + r"\b",
+        # "špatná baterie", "baterie KO"
+        r"(?<!neni )\bspatn\w*\s+" + _BATTERY_NOUN + r"\b",
+        r"\b" + _BATTERY_NOUN + r"\s+(?:je\s+)?(?:uz\s+)?(?:ko|spatn\w*)\b",
         r"\bbaterie\s+(?:je\s+)?(?:na\s+vymenu|k\s+vymene|odesla|"
         r"hlasi\s+(?:servis|vymenu|udrzbu))\b",
         # MacBook: "Baterie: hlásí výměnu", "servis baterie doporučen"
@@ -1301,7 +1365,7 @@ _MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
         # Runs only on mains: "musí být na nabíječce, aby byl zapnutý"
         # (an iPhone/iPad/AirPods battery like that is a manual review).
         r"\bmusi\s+byt\s+(?:stale\s+|porad\s+|neustale\s+)?(?:na\s+nabijec\w*|v\s+zasuvce|"
-        r"pripojen\w*\s+(?:k|ke|na)\s+(?:nabijec\w*|zdroj\w*|adapter\w*|sit\w*|zasuvce))",
+        r"pripojen\w*\s+(?:(?:k|ke|na)\s+(?:nabijec\w*|zdroj\w*|adapter\w*|sit\w*|zasuvce)|v\s+siti))",
         r"\bfunguje\s+(?:jen|pouze|jenom)\s+(?:na|s|se|pri|po)\s+(?:pripojen\w*\s+)?"
         r"(?:nabijeck\w*|nabijec\w*|zdroj\w*|adapter\w*|zasuvk\w*)",
     ),
@@ -1328,6 +1392,9 @@ _MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\b" + _BROKEN + r"\s+" + _GAP + r"(?:web\s*kamer\w*|webkamer\w*|kamer\w*)\b",
     ),
     "touchpad_issue": (
+        # "nefunguje force click na trackpadu"
+        r"\b" + _BROKEN + r"\s+force\s*-?\s*click(?:\s+na\s+(?:trackpadu|touchpadu))?",
+        r"\bforce\s*-?\s*click\s+(?:\w+\s+)?" + _BROKEN,
         r"\b(?:" + _BROKEN + r"\s+)?hapticka\s+odezva(?:\s+trackpadu|\s+touchpadu)?(?:\s+" + _BROKEN + r")?",
         r"\b(?:ctec\w*\s+otisk\w*(?:\s+prstu)?|snimac\w*\s+otisk\w*(?:\s+prstu)?)"
         + _NEAR + _BROKEN,
@@ -1361,11 +1428,14 @@ _MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
     "cosmetic_crack": (
         r"\bprask\w*" + r"(?:\s+(?!" + _MAJOR_WORD + r")\S+){0,2}?\s+(?:na|u|v|ve)\s+"
         r"(?:(?!" + _MAJOR_WORD + r")\w+\s+)?"
-        r"(?:rameck\w*|ramu|krytu|plastu|plast\w*|touchpad\w*|spodk\w*|"
+        r"(?:rameck\w*|ramu|kryt\w*|van[eyi]\w*|plastu|plast\w*|touchpad\w*|spodk\w*|"
         r"podlozk\w*|opern\w*|palmrest\w*|sasi|boku|bok|hran\w*|"
         # "prasklina v rohu displeje" is a cracked display.
         r"(?:rohu|roh)\b(?!\s+(?:displej|display|obrazovk|lcd|panel|skla|sklicka)))\b",
         r"\b(?:rameck\w*|kryt|plast|roh|spodek)\w*\s+(?:je\s+)?prask\w*",
+        # "Prasklý lcd cover", "prasklina na palmrestu a lcd coveru" (the lid)
+        r"\bprask\w*\s+(?:(?:na|v)\s+)?(?:(?:palmrest\w*|kryt\w*)\s+a\s+)?(?:lcd\s+)?cover\w*",
+        r"\b(?:lcd\s+)?cover\w*\s+(?:je\s+)?(?:\w+\s+)?prask\w*",
         # "praskly ramecek displeje", "prasknute vicko", "prasklinka case",
         # "prasklý zadní kryt"
         r"\bprask\w*\s+(?:(?:zadni|spodni|horni|vrchni)\s+)?"
@@ -1471,7 +1541,7 @@ _MAJOR_NOUN = (
     r"(?:displej\w*|display|lcd|obrazovk\w*|obraz|monitor\w*|dotyk\w*|"
     r"zakladn\w*\s+desk\w*|desk[auye]|desce|motherboard|grafik\w*|gpu|"
     r"procesor\w*|cpu|ssd|disk|hdd|face\s*id|touch\s*id|klavesnic\w*|"
-    r"touchpad\w*|trackpad\w*|wifi|wi-fi|zvuk|reprodukt\w*|mikrofon\w*)"
+    r"touchpad\w*|touch\s+pad|trackpad\w*|wifi|wi-fi|zvuk|reprodukt\w*|mikrofon\w*)"
 )
 _MAJOR_BROKEN = (
     r"(?:nefunkcni|nefunguj\w*|nereaguj\w*|nejde(?!\s+o\b)|nejdou|nesviti|vadn\w*|mrtv\w*|"
@@ -1525,6 +1595,10 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bnahradni\s+dily\b",
     r"\bna\s+dily\b",
     r"\bna\s+nd\b",
+    # Slovak: "na diely", "náhradné diely", "Diely z notebooku".
+    r"\bna\s+(?:nahradne\s+)?diely\b",
+    r"\bnahradne\s+diely\b",
+    r"\bdiely\s+(?:z|zo)\b",
     r"\bnejde\s+(?:zapnout|spustit)\b",
     r"\bnezapne\s+se\b",
     r"\bnezapina\b",
@@ -1547,6 +1621,11 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bpo\s+vode\b",
     r"\bzatek\w*\s+(?:\w+\s+)?vod\w*",
     r"\bzateceni\b",
+    # "polit kávou", "oxidace na základní desce", "zoxidovaný konektor".
+    r"\bpolit\w*\s+(?:\w+\s+)?(?:kav|caj|vod|pit|limonad|col|pivem|dzus)\w*",
+    r"\boxidac\w*\s+(?:\w+\s+){0,2}?(?:desc\w*|desk\w*|konektor\w*|board\w*|cip\w*)",
+    r"\bzoxidovan\w*\s+(?:\w+\s+)?(?:konektor\w*|desk\w*|desc\w*|port\w*|cip\w*)",
+    r"\b(?:konektor|desk|desc|port)\w*\s+(?:je\s+)?(?:\w+\s+)?zoxidovan\w*",
     # "spadl do vody", "byl ve vodě" ("nikdy nebyl ve vodě" is removed as
     # benign wording before this check).
     r"\bspadl\w*\s+(?:\w+\s+){0,2}?do\s+(?:vody|vany|zachodu|umyvadla|bazenu|more|"
@@ -1596,34 +1675,49 @@ def _remove_known_component_failures(
     ).strip()
 
 
+_GENERIC_FAIL = r"(?:nefunkcni|nefunguj(?:e|i|ou))"
+# The device itself is the subject: "notebook je nefunkční", "nefunkční
+# iPhone", "prodám nefunkční Apple Watch", "nic nefunguje".
+_DEVICE_SUBJECT = (
+    r"(?:notebook\w*|ntb|laptop\w*|pocitac\w*|telefon\w*|mobil\w*|iphon\w*|ipad\w*|"
+    r"tablet\w*|macbook\w*|zarizeni|stroj\w*|kus\w*|airpods|hodinky|watch|vse|vsechno|"
+    r"cel[yaeu]\w*|nic|prodam|prodavam|nabizim)"
+)
+_DEVICE_FAILURE_RE = re.compile(
+    r"\b" + _DEVICE_SUBJECT + r"(?:\s+[^\s.]+){0,3}?\s+" + _GENERIC_FAIL + r"\b"
+    r"|\b" + _GENERIC_FAIL + r"(?:\s+[^\s.]+){0,2}?\s+" + _DEVICE_SUBJECT + r"\b"
+)
+
+
+def _generic_failure_level(text: str, title: str = "") -> str | None:
+    """"device" (reject), "component" (manual review) or None.
+
+    A generic "nefunkční"/"nefunguje" left after the known defects were
+    removed rejects only when it is in the title or its subject is the
+    device; "nefunkční interní Wi-Fi", "LTE slot nefunguje" name a part.
+    """
+    if _matches_any(text, _PARTS_PATTERNS):
+        return "device"
+
+    cleaned = _remove_known_component_failures(text)
+
+    if not re.search(r"\b" + _GENERIC_FAIL + r"\b", cleaned):
+        return None
+
+    title_cleaned = _remove_known_component_failures(title)
+
+    if re.search(r"\b" + _GENERIC_FAIL + r"\b", title_cleaned) or _DEVICE_FAILURE_RE.search(
+        cleaned
+    ):
+        return "device"
+
+    return "component"
+
+
 def _is_entire_device_nonfunctional(
     text: str,
 ) -> bool:
-    if _matches_any(
-        text,
-        _PARTS_PATTERNS,
-    ):
-        return True
-
-    cleaned = _remove_known_component_failures(
-        text
-    )
-
-    # Generic wording remains a hard reject only if it was not merely
-    # describing a known component defect.
-    if re.search(
-        r"\bnefunkcni\b",
-        cleaned,
-    ):
-        return True
-
-    if re.search(
-        r"\bnefunguj(?:e|i|ou)\b",
-        cleaned,
-    ):
-        return True
-
-    return False
+    return _generic_failure_level(text, text) == "device"
 
 
 # ---------------------------------------------------------------------------
@@ -1826,11 +1920,18 @@ def classify_listing(
     )
     # Text for the "whole device broken" rule: minor defects removed.
     minor_combined = damage_text
+    minor_title = find_minor_defects(
+        title_damage_text, laptop=is_laptop, phone=is_phone
+    )[1]
 
     if (
         _matches_any(combined_text, _SCAM_STRONG_PATTERNS)
-        or _EUR_PRICE_RE.search(f"{title} {description or ''}")
-        or len(_find_matching_patterns(combined_text, _SCAM_WEAK_PATTERNS)) >= 2
+        or len(_find_matching_patterns(combined_text, _SCAM_WEAK_PATTERNS))
+        + bool(
+            _EUR_PRICE_RE.search(f"{title} {description or ''}")
+            or _EUR_AMOUNT_RE.search(combined_text)
+        )
+        >= 2
     ):
         info_flags.append("scam_risk")
 
@@ -2051,6 +2152,14 @@ def classify_listing(
             damage_text, _PHONE_BODY_DAMAGE_PATTERNS
         )
 
+    # iPhone/iPad: any crack left after the benign wording ("popraskaný
+    # display", "zadní sklo je popraskané", "nahoře trošičku prasklý") and
+    # a damaged display/glass.
+    if is_phone and not _matches_any(minor_combined, _PARTS_PATTERNS) and (
+        _PHONE_CRACK_RE.search(damage_text) or _PHONE_DAMAGED_SCREEN_RE.search(damage_text)
+    ):
+        manual_defect_flags.append("cracked")
+
     # A title that is only "... - Fleky" / "pruhy": a display fault.
     if item_type == "device" and _TITLE_DISPLAY_FAULT_RE.search(title_damage_text):
         manual_defect_flags.append("display_issue")
@@ -2081,9 +2190,17 @@ def classify_listing(
     # Parts / entire device nonfunctional
     # ------------------------------------------------------------------
 
-    if _is_entire_device_nonfunctional(
-        minor_combined
-    ):
+    failure_level = _generic_failure_level(minor_combined, minor_title)
+
+    if failure_level == "component":
+        return ClassificationResult(
+            decision="manual_review",
+            item_type=item_type,
+            risk_flags=_deduplicate(risk_flags + ["component_issue"]),
+            reason="A component of the device is described as non-functional.",
+        )
+
+    if failure_level == "device":
         return ClassificationResult(
             decision="reject",
             item_type="parts",
