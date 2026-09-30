@@ -9,7 +9,7 @@ and derives an automatic reference price per model group:
                 model (last MARKET_SAMPLE_DAYS days) + final prices of
                 ended Aukro auctions with bids ("sold")
     outliers  = removed (< 0.55x or > 1.7x median: scams, parts, typos)
-    market    = median of sold prices if >= 3 exist, otherwise the
+    market    = median of sold prices if >= 5 exist, otherwise the
                 MARKET_PRICE_PERCENTILE of asking prices (asking prices are
                 higher than real sale prices, hence a low percentile)
     max cost  = the highest purchase price that still meets
@@ -155,6 +155,13 @@ MIN_OBSERVATION_PRICE = 1_000
 BLOCKED_PAUSE_SECONDS = 900
 OUTLIER_LOW = 0.55
 OUTLIER_HIGH = 1.7
+# Listings not seen for this many days are deleted (database.prune_old_data).
+PRUNE_DAYS = 60
+# Sold results replace asking prices only when there are this many: an
+# Aukro sale has no seller name, so 3 DEMO auctions of one dealer looked
+# like 3 sellers (iphone 13 mini 128gb: 4 200 vs 48 sellers asking p25
+# 4 700).  With fewer, asking prices decide.
+MIN_SOLD_FOR_SOLD_PRICE = 5
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +351,7 @@ def estimate_price(
             return None
         percentile = max(20, percentile - MODEL_LEVEL_PERCENTILE_DROP)
 
-    if len(clean_sold) >= 3:
+    if len(clean_sold) >= MIN_SOLD_FOR_SOLD_PRICE:
         market = int(statistics.median(clean_sold))
     else:
         market = _percentile(clean_asks or clean_all, percentile)
@@ -1022,6 +1029,14 @@ def run_forever() -> None:
                         logger.info("Removed %d old market observation(s)", removed)
                 except Exception:
                     logger.exception("Market data cleanup failed")
+
+                # Old listings / price history / unknown models (once a day).
+                try:
+                    pruned = database.prune_old_data(days=PRUNE_DAYS)
+                    if any(pruned.values()):
+                        logger.info("Pruned old data: %s", pruned)
+                except Exception:
+                    logger.exception("Pruning old data failed")
 
                 # Every stored price, also of groups no current query
                 # touches: prices without recent data are removed.

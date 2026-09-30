@@ -86,6 +86,14 @@ def normalize_text(text: str) -> str:
 
     # Glued product names: ``MacBookAir`` / ``MacbookPro``.
     value = re.sub(r"\bmacbook(?=(?:air|pro|neo)\b)", "macbook ", value)
+    # Glued chip / line / generation / capacity: "M2PRO", "iPadPro 11",
+    # "mini6", "Pro2", "Max128gb".
+    value = re.sub(r"\bm([1-5])(pro|max|ultra)\b", r"m\1 \2", value)
+    value = re.sub(r"\bipad(pro|air|mini)(?![a-z])", r"ipad \1", value)
+    value = re.sub(r"\b(pro|air|mini)(\d{1,2})\b", r"\1 \2", value)
+    value = re.sub(
+        r"\b(max|pro|plus|mini)(\d{2,4}\s*(?:gb|tb))\b", r"\1 \2", value
+    )
 
     # Marketplace shorthand ``128g`` / ``64G`` / ``1T`` for capacities.
     value = re.sub(
@@ -265,21 +273,38 @@ def _extract_labeled_capacity(
         for label in labels
     )
 
-    patterns = (
-        rf"(?<![\d.])(\d{{1,4}})(gb|tb)\s*(?:{labels_pattern})\b",
-        rf"\b(?:{labels_pattern})\s*(\d{{1,4}})(gb|tb)\b",
+    # "ssd 512gb ram 16gb": 512gb belongs to the label BEFORE it, not to
+    # "ram" after it; "rtx 3070 8gb ram 32gb": 8gb is the GPU's memory.
+    # ("8gb ram 120gb ssd": "ram" already belongs to 8gb, so 120gb is free.)
+    other_label_before = re.compile(
+        rf"(?<!gb )(?<!tb )(?<!gb)(?<!tb)\b(?:{_ALL_CAPACITY_LABELS})\s*$"
     )
 
-    for pattern in patterns:
-        match = re.search(pattern, text)
+    for match in re.finditer(
+        rf"(?<![\d.])(\d{{1,4}})(gb|tb)\s*(?:{labels_pattern})\b", text
+    ):
+        before = text[:match.start()]
+        capacity = _canonical_capacity(int(match.group(1)), match.group(2))
+        if other_label_before.search(before) or _looks_like_gpu_memory(
+            text, match.start(), capacity
+        ):
+            continue
+        return capacity
 
-        if match:
-            return _canonical_capacity(
-                int(match.group(1)),
-                match.group(2),
-            )
+    match = re.search(
+        rf"\b(?:{labels_pattern})\s*(\d{{1,4}})(gb|tb)\b", text
+    )
+
+    if match:
+        return _canonical_capacity(
+            int(match.group(1)),
+            match.group(2),
+        )
 
     return None
+
+
+_ALL_CAPACITY_LABELS = "ram|memory|pamet|ssd|storage|disk|uloziste|hdd|emmc"
 
 
 def _looks_like_gpu_memory(
@@ -330,6 +355,10 @@ def _extract_ram_storage(
             "pamet",
         ),
     )
+
+    # 512 GB of "RAM" is a misread label, not memory.
+    if ram is not None and _capacity_to_gb(ram) > 128:
+        ram = None
 
     storage = _extract_labeled_capacity(
         text,
@@ -498,11 +527,36 @@ def _extract_cpu(text: str) -> str | None:
     match = re.search(r"\b([3-9])([1-9])(\d{2})(hs|hx|h|u)\b", text)
 
     # "Intel 8350U" without "i5" is an Intel chip, not a Ryzen.
-    if match and not re.search(r"\b(?:intel|core|celeron|pentium|xeon)\b", text):
-        tier = {"1": 3, "2": 3, "3": 5, "4": 5, "5": 5, "6": 5, "7": 7, "8": 7, "9": 9}[match.group(2)]
+    if (
+        match
+        and not re.search(r"\b(?:intel|core|celeron|pentium|xeon)\b", text)
+        and not _bare_number_is_intel(match.group(0))
+    ):
+        # AMD naming: x1xx-x4xx Ryzen 3 (5300U, 7320U, 7440U), x5xx/x6xx
+        # Ryzen 5, x7xx/x8xx Ryzen 7, x9xx Ryzen 9.
+        tier = {"1": 3, "2": 3, "3": 3, "4": 3, "5": 5, "6": 5, "7": 7, "8": 7, "9": 9}[match.group(2)]
         return f"ryzen {tier} {''.join(match.groups())}"
 
     return None
+
+
+def _bare_number_is_intel(number: str) -> bool:
+    """A 4-digit mobile CPU number written without i5/Ryzen that only
+    Intel uses: 8750H/9750H, 8250U/8365U, 7200U, 6300U, 5200U, 4210U,
+    3317U.  AMD numbers end in 0/5 with the 3rd digit never 1; AMD 7000
+    has a non-zero 3rd digit, AMD 8000 a 3rd digit 4 and no 9000 H/U."""
+    digits = number[:4]
+    suffix = number[4:]
+    gen, tier, third, last = digits
+    return (
+        last not in "05"
+        or third == "1"
+        or (gen == "9" and suffix in {"h", "u"})
+        or (gen == "8" and (third != "4" or tier in "123"))
+        or (gen == "7" and third == "0")
+        or (gen == "6" and tier in "1235")
+        or (gen in "45" and tier in "12")
+    )
 
 
 def _extract_gpu(text: str) -> str | None:
@@ -612,6 +666,14 @@ def _normalize_iphone(
 
         if year_match:
             parts.append(year_match.group(1))
+        else:
+            # "SE 2. gen" is the 2020 model (a "2021" purchase year is not).
+            gen_match = re.search(
+                r"\bse\s*\(?\s*([123])\s*\.?\s*(?:gen\w*|generace|nd|rd|st)\b",
+                text,
+            )
+            if gen_match:
+                parts.append({"1": "2016", "2": "2020", "3": "2022"}[gen_match.group(1)])
 
     suffix: str | None = None
 
@@ -669,6 +731,8 @@ def _normalize_ipad(text: str) -> str | None:
     """'ipad air m2 11 256gb', 'ipad pro 11 m4 512gb', 'ipad mini 6 64gb',
     'ipad 10 64gb'.  Generation or chip is required: an iPad 5 and an iPad
     10 differ by thousands of CZK."""
+    # "iPad 2 Mini" == "iPad mini 2".
+    text = re.sub(r"\bipad\s+(\d)\s+(mini|air|pro)\b", r"ipad \2 \1", text)
     match = re.search(r"\bipad\s*(pro|air|mini)?\b", text)
 
     if match is None:
@@ -693,6 +757,9 @@ def _normalize_ipad(text: str) -> str | None:
             parts.append(screen)
         parts.append(f"m{chip.group(1)}")
     elif generation:
+        # "iPad Pro 11 4. gen" and "12.9 4. gen" are different machines.
+        if screen:
+            parts.append(screen)
         parts.append(generation.group(1))
     elif bare_number and not (line == "pro" and bare_number.group(1) in {"11", "12", "13"}):
         parts.append(bare_number.group(1))
@@ -727,6 +794,11 @@ def _normalize_airpods(text: str) -> str | None:
 
     if re.match(r"\s*max\b", rest):
         return "airpods max"
+
+    # "AirPods 2 Pro" == "AirPods Pro 2".
+    swapped = re.match(r"\s*(\d)\s*\.?\s*(?:gen\w*|generace)?\s+pro\b", rest)
+    if swapped and 1 <= int(swapped.group(1)) <= 3:
+        return f"airpods pro {swapped.group(1)}"
 
     pro = re.match(r"\s*pro\b", rest)
     after = rest[pro.end():] if pro else rest
@@ -791,6 +863,8 @@ def _extract_macbook_screen(
 
 def _extract_apple_chip(
     text: str,
+    *,
+    allow_upgrade: bool = False,
 ) -> str | None:
     match = re.search(
         r"\bm([1-5])"
@@ -803,9 +877,19 @@ def _extract_apple_chip(
         return None
 
     result = f"m{match.group(1)}"
+    variant = match.group(2)
 
-    if match.group(2):
-        result += f" {match.group(2)}"
+    if variant is None and allow_upgrade:
+        # Title "MacBook Pro M3", description "M3 Pro, 36 GB": the same
+        # generation named with its variant later is the real chip.
+        later = re.search(
+            rf"\bm{match.group(1)}\s+(pro|max|ultra)\b", text[match.end():]
+        )
+        if later:
+            variant = later.group(1)
+
+    if variant:
+        result += f" {variant}"
 
     return result
 
@@ -837,7 +921,7 @@ def _normalize_macbook(
     if screen:
         parts.append(screen)
 
-    apple_chip = _extract_apple_chip(text)
+    apple_chip = _extract_apple_chip(text, allow_upgrade=variant == "pro")
 
     cpu = apple_chip or _extract_cpu(text)
 
@@ -1138,7 +1222,7 @@ _GAMING_FAMILY_RE = re.compile(
 # Graphics cards, desktops and consoles of gaming brands.
 _NOT_A_LAPTOP_RE = re.compile(
     r"\b(?:tower|desktop|sestava|pc\s+skrin\w*|grafick\w*|graphics\s+card|"
-    r"ally|handheld|monitor)\b"
+    r"ally|handheld|monitor|(?:gaming|herni)\s+pc)\b"
 )
 
 
@@ -1428,6 +1512,26 @@ def model_group_key(model_key: str) -> str | None:
     return " ".join(head)
 
 
+_BARE_CPU_RE = re.compile(r"i[3579]|ryzen(?: ai)? [3579]|core ultra [579]")
+
+
+def legacy_price_group_key(model_key: str) -> str | None:
+    """The group a bare-CPU laptop key had before it was folded into its
+    model ("dell latitude 5400 i5"): your old /price there still counts."""
+    tokens = model_key.split()
+    if not tokens or tokens[0] in {"iphone", "ipad", "airpods", "macbook"}:
+        return None
+    if _GPU_IN_KEY_RE.search(model_key):
+        return None
+    cpu = _CPU_IN_KEY_RE.search(model_key)
+    model = model_group_key(model_key)
+    if cpu is None or model is None or not _BARE_CPU_RE.fullmatch(cpu.group(0)):
+        return None
+    if price_group_key(model_key) != model:
+        return None
+    return f"{model} {cpu.group(0)}"
+
+
 def _laptop_group_key(model_key: str) -> str:
     """Windows laptop price group.
 
@@ -1467,6 +1571,12 @@ def _laptop_group_key(model_key: str) -> str:
         return " ".join(head + [model_code])
 
     if len(head) >= 2 and cpu:
+        # A bare "i5" / "ryzen 5" spans many generations of CPU: it must
+        # not form a smaller (dealer-dominated) group than the model.
+        if _BARE_CPU_RE.fullmatch(cpu.group(0)):
+            model = model_group_key(model_key)
+            if model:
+                return model
         return " ".join(head + [cpu.group(0)])
 
     return " ".join(

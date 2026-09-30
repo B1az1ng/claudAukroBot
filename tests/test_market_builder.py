@@ -99,7 +99,7 @@ def test_estimate_removes_outliers_and_uses_low_percentile() -> None:
 
 def test_sold_prices_win_over_asking_prices() -> None:
     samples = _asks(12000, 12500, 13000) + [
-        {"kind": "sold", "price": p} for p in (10000, 10400, 10200)
+        {"kind": "sold", "price": p} for p in (10000, 10400, 10200, 10100, 10300)
     ]
     assert market_builder.estimate_price(samples)["market_price"] == 10200
 

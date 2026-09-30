@@ -78,7 +78,7 @@ def test_defaults_are_quiet(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert settings.manual_review_notifications is False
     assert settings.manual_price_requests is False
-    assert settings.suspicious_price_ratio == 0.5
+    assert settings.suspicious_price_ratio == 0.0
     assert settings.detail_wait_minutes == 3.0
 
 

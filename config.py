@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,11 +54,17 @@ def parse_float(
     normalized = value.strip().replace(",", ".")
 
     try:
-        return float(normalized)
+        number = float(normalized)
     except ValueError as exc:
         raise ConfigError(
             f"{name} must be a number, got {value!r}"
         ) from exc
+
+    # float() accepts "nan"/"inf", which pass every "< x" validation.
+    if not math.isfinite(number):
+        raise ConfigError(f"{name} must be a finite number, got {value!r}")
+
+    return number
 
 
 def parse_list(
@@ -332,9 +340,16 @@ class Settings:
             )
 
         # A share, not percent: MIN_ROI=15 would silently mean "no deals".
-        if self.min_roi > 2:
+        if self.min_roi > 1:
             raise ConfigError(
-                "MIN_ROI is a share (0.15 = 15 %), not a percentage"
+                f"MIN_ROI is a share (0.15 = 15 %), not a percentage; "
+                f"got {self.min_roi:g}"
+            )
+
+        if self.laptop_min_roi is not None and self.laptop_min_roi > 1:
+            raise ConfigError(
+                f"LAPTOP_MIN_ROI is a share (0.15 = 15 %), not a percentage; "
+                f"got {self.laptop_min_roi:g}"
             )
 
         if self.low_seller_review_threshold < 0:
@@ -557,6 +572,10 @@ def _parse_optional_threshold(
     if not raw or raw.lower() in {"none", "off", "-"}:
         return None
 
+    if kind is float:
+        # "0,15" (decimal comma) like MIN_ROI; rejects nan/inf.
+        return parse_float(raw, name=name)
+
     try:
         return kind(raw)
     except ValueError as exc:
@@ -752,7 +771,7 @@ def load_settings() -> Settings:
         ),
         suspicious_price_ratio=parse_float(
             os.getenv("SUSPICIOUS_PRICE_RATIO"),
-            0.5,
+            0.0,
             name="SUSPICIOUS_PRICE_RATIO",
         ),
         detail_wait_minutes=parse_float(
@@ -818,6 +837,7 @@ def load_settings() -> Settings:
         near_miss_min_real_profit=parse_int(
             os.getenv("NEAR_MISS_MIN_REAL_PROFIT"), 1_000, name="NEAR_MISS_MIN_REAL_PROFIT"
         ),
+        # "DECISION_PRICE_FACTOR=" (empty) means the default 1.0.
         decision_price_factor=parse_float(
             os.getenv("DECISION_PRICE_FACTOR"), 1.0, name="DECISION_PRICE_FACTOR"
         ),
@@ -938,6 +958,74 @@ def require_telegram_config() -> None:
 LOG_DIR = Path(__file__).resolve().parent / "logs"
 
 
+# Telegram bot token in URLs ("/bot123456:AAE.../getUpdates" in a requests
+# error) and on its own.
+_BOT_TOKEN_RE = re.compile(r"\bbot(\d+):[A-Za-z0-9_-]+")
+_BARE_TOKEN_RE = re.compile(r"(?<![\w:])(\d{6,12}):[A-Za-z0-9_-]{30,}")
+
+
+def redact_secrets(text: str) -> str:
+    text = _BOT_TOKEN_RE.sub(r"bot\1:***", text)
+    return _BARE_TOKEN_RE.sub(r"\1:***", text)
+
+
+def _redact_record(record: logging.LogRecord) -> None:
+    try:
+        message = record.getMessage()
+    except Exception:
+        message = None
+    if message is not None:
+        redacted = redact_secrets(message)
+        if redacted != message:
+            record.msg, record.args = redacted, None
+
+    if record.exc_info and record.exc_info[0] is not None and not record.exc_text:
+        text = logging.Formatter().formatException(record.exc_info)
+        redacted = redact_secrets(text)
+        if redacted != text:
+            # Formatters reuse the cached exc_text instead of re-formatting.
+            record.exc_text = redacted
+    elif record.exc_text:
+        record.exc_text = redact_secrets(record.exc_text)
+
+    if record.stack_info:
+        record.stack_info = redact_secrets(record.stack_info)
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Replaces Telegram bot tokens in log messages and tracebacks with
+    ``bot<id>:***``."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        _redact_record(record)
+        return True
+
+
+def install_secret_redaction() -> None:
+    """Redact tokens in every log record: a record-factory hook (covers
+    handlers created later, e.g. telebot's own) plus a filter on every
+    existing handler.  Idempotent."""
+    factory = logging.getLogRecordFactory()
+    if not getattr(factory, "_redacts_secrets", False):
+        def redacting_factory(*args, **kwargs):  # type: ignore[no-untyped-def]
+            record = factory(*args, **kwargs)
+            _redact_record(record)
+            return record
+
+        redacting_factory._redacts_secrets = True  # type: ignore[attr-defined]
+        logging.setLogRecordFactory(redacting_factory)
+
+    loggers = [logging.getLogger()] + [
+        logger
+        for logger in logging.Logger.manager.loggerDict.values()
+        if isinstance(logger, logging.Logger)
+    ]
+    for logger in loggers:
+        for handler in logger.handlers:
+            if not any(isinstance(f, SecretRedactionFilter) for f in handler.filters):
+                handler.addFilter(SecretRedactionFilter())
+
+
 def add_file_logging(name: str, fmt: str) -> None:
     """Also write the log to logs/<name>.log, rotated at 5 MB (3 old files).
 
@@ -945,6 +1033,9 @@ def add_file_logging(name: str, fmt: str) -> None:
     on Windows (the file is locked while another process writes to it).
     """
     if not LOG_TO_FILE:
+        # main.py builds its own handlers and then calls this function:
+        # redaction is installed on every path.
+        install_secret_redaction()
         return
 
     from logging.handlers import RotatingFileHandler
@@ -959,11 +1050,13 @@ def add_file_logging(name: str, fmt: str) -> None:
             delay=True,
         )
     except OSError:
+        install_secret_redaction()
         logging.getLogger(__name__).warning("Cannot write logs to %s", LOG_DIR)
         return
 
     handler.setFormatter(logging.Formatter(fmt))
     logging.getLogger().addHandler(handler)
+    install_secret_redaction()
 
 
 def configure_logging() -> None:
@@ -973,6 +1066,7 @@ def configure_logging() -> None:
         format=fmt,
     )
     add_file_logging(Path(sys.argv[0]).stem or "bot", fmt)
+    install_secret_redaction()
 
 
 def get_database_path() -> Path:

@@ -83,8 +83,8 @@ def test_unchanged_keys_of_existing_lines() -> None:
     [
         # The model number of a business line stays in the group: without it
         # "dell latitude i5" would pool every Latitude of a decade.
-        ("dell latitude e5510 i5 16gb 512gb", "dell latitude e5510 i5", "dell latitude e5510"),
-        ("acer travelmate x3410-m i5 8gb 2tb", "acer travelmate x3410-m i5", "acer travelmate x3410-m"),
+        ("dell latitude e5510 i5 16gb 512gb", "dell latitude e5510", "dell latitude e5510"),
+        ("acer travelmate x3410-m i5 8gb 2tb", "acer travelmate x3410-m", "acer travelmate x3410-m"),
         # Generations are separate models.
         ("lenovo thinkpad t14s g4 i5-1335u", "lenovo thinkpad t14s g4 i5-1335u", "lenovo thinkpad t14s g4"),
         # MacBook model level from the canonical group.
