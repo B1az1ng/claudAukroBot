@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 from urllib.parse import urljoin
 
+from curl_cffi import requests
 from curl_cffi.requests.exceptions import RequestException
 
 import config
@@ -60,12 +61,63 @@ _LD_JSON_RE = re.compile(
 _HREF_RE = re.compile(r'href="([^"]+)"')
 
 
+CONSENT_WALL_HOST = "cmp.seznam.cz"
+SBAZAR_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/150.0.0.0 Safari/537.36"
+)
+
+
 class SbazarClient(BazosClient):
     SITE = PLATFORM
     LABEL = "Sbazar"
     # Every real Sbazar page (a search without results too) is an Astro
     # page; a captcha/challenge or an empty answer is not.
     PAGE_MARKERS = ("astro-island",)
+
+    _browser_like = False
+
+    def _make_session(self) -> requests.Session:
+        if self._browser_like:
+            return super()._make_session()
+
+        # No browser impersonation by default: Seznam sends a browser-looking
+        # client to its cookie-consent wall (cmp.seznam.cz) instead of the
+        # results, while this plain client gets the page itself.
+        return requests.Session(
+            headers={
+                "User-Agent": SBAZAR_USER_AGENT,
+                "Accept": (
+                    "text/html,"
+                    "application/xhtml+xml,"
+                    "application/xml;q=0.9,"
+                    "*/*;q=0.8"
+                ),
+                "Accept-Language": (
+                    "cs-CZ,cs;q=0.9,en;q=0.7"
+                ),
+            }
+        )
+
+    def get_html(self, url: str) -> str:
+        html = super().get_html(url)
+
+        if CONSENT_WALL_HOST not in (self.last_final_url or ""):
+            return html
+
+        # Seznam's cookie-consent wall instead of the page: try the page
+        # once more with the other kind of client (plain <-> browser-like)
+        # and keep whichever gets through.
+        logger.info(
+            "Sbazar sent the Seznam consent page for %s; retrying with the "
+            "other HTTP client",
+            url,
+        )
+        self.session.close()
+        self._browser_like = not self._browser_like
+        self.session = self._make_session()
+        return super().get_html(url)
 
 
 @dataclass(slots=True)
@@ -361,6 +413,16 @@ def _process_listings(
             ) and not _failed_details.should_skip(listing.item_id):
                 try:
                     detail = parse_detail_page(client.get_html(listing.url))
+
+                    if detail == SbazarDetail(None, None, None, None):
+                        # No advert data (a consent/challenge page): not
+                        # "fetched" - a description-less advert must not be
+                        # judged by its title as if it had none.
+                        raise ValueError(
+                            f"no advert data on the detail page (final URL "
+                            f"{client.last_final_url})"
+                        )
+
                     complete = database.upsert_scraped_item(build_item(listing, detail))
                     database.mark_item_details_fetched(int(complete["db_id"]))
                     fetched_detail = True
@@ -377,6 +439,8 @@ def _process_listings(
                 except NotFoundError as exc:
                     _failed_details.remember(listing.item_id)
                     logger.warning("%s; not retried for 24 h", exc)
+                except ValueError as exc:
+                    logger.warning("Sbazar detail %s: %s", listing.url, exc)
                 except Exception:
                     logger.exception("Failed to fetch/parse Sbazar detail %s", listing.url)
 

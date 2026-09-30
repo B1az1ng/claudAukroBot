@@ -1225,7 +1225,10 @@ class BazosClient:
         self.blocked_until = 0.0
         # Final URL (after redirects) of the last page fetched.
         self.last_final_url: str | None = None
-        self.session = requests.Session(
+        self.session = self._make_session()
+
+    def _make_session(self) -> requests.Session:
+        return requests.Session(
             impersonate=IMPERSONATE,
             headers={
                 "Accept-Language": (

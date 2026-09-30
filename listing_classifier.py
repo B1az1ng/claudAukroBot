@@ -158,24 +158,24 @@ def _classify_condition(
 _ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
     # Explicit "only box".
     # "iPhone 13, jen krabice chybi" is a normal phone -> negative lookahead.
-    r"\b(?:pouze|jen|samotna|prazdna)\s+"
+    r"\b(?:pouze|jen|samotna|samotne|prazdna|prazdne)\s+"
     r"(?:originalni\s+)?"
-    r"(?:krabicka|krabice)\b"
+    r"(?:krabick[ay]|krabice)\b"
     r"(?!\s+(?:chybi|neni|nemam|neprilozena|nedodavam))",
 
     r"\bbez\s+telefonu\s+"
     r"(?:pouze|jen)\s+"
     r"(?:originalni\s+)?"
-    r"(?:krabicka|krabice)\b",
+    r"(?:krabick[ay]|krabice)\b",
 
     r"\bbez\s+notebooku\s+"
     r"(?:pouze|jen)\s+"
     r"(?:originalni\s+)?"
-    r"(?:krabicka|krabice)\b",
+    r"(?:krabick[ay]|krabice)\b",
 
     # Box belonging to something.
     r"\b(?:originalni\s+)?"
-    r"(?:krabicka|krabice)\s+od\b",
+    r"(?:krabick[ay]|krabice)\s+od\b",
 
     # Explicit "only accessory".  "iPhone 12 jen baterie 79 %" / "jen
     # displej prasklý" name the only flaw of a phone, not an accessory.
@@ -199,7 +199,7 @@ _ACCESSORY_PREFIX_PATTERNS: tuple[str, ...] = (
     r"(?:(?:nova|novy|nove|originalni|orig|puvodni|usb-c|magsafe|"
     r"ceska|cesky|cz|sk|anglicka|kompatibilni|nahradni|ochranne|"
     r"ochranny|tvrzene|flipove|silikonove|\d{1,3}x|\d{1,3}w)\s+){0,4}"
-    r"(?:krabicka|krabice|nabijecka|nabijacka|adapter|obal|kryt|"
+    r"(?:krabick[ay]|krabice|nabijecka|nabijacka|adapter|obal|kryt|"
     r"pouzdro|display|displej|baterie|zdroj|klavesnice|"
     r"zakladni\s+deska|panty|pant|chladic|ventilator|konektor|kabel|"
     r"dokovaci\s+stanice|dock|brasna|batoh|sklo|folie)\b"

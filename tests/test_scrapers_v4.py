@@ -834,7 +834,7 @@ def test_run_once_pauses_between_urls(
 
 @pytest.mark.parametrize(
     "client_cls",
-    [scraper_bazos.BazosClient, scraper_aukro.AukroClient, scraper_sbazar.SbazarClient],
+    [scraper_bazos.BazosClient, scraper_aukro.AukroClient],
 )
 def test_session_impersonates_chrome_without_a_hand_written_user_agent(
     client_cls: Any,
@@ -846,6 +846,44 @@ def test_session_impersonates_chrome_without_a_hand_written_user_agent(
         assert "User-Agent" not in client.session.headers
     finally:
         client.close()
+
+
+def test_sbazar_uses_a_plain_client_seznam_consent_wall_otherwise() -> None:
+    # A browser-like client got cmp.seznam.cz/nastaveni-souhlasu for hours.
+    client = scraper_sbazar.SbazarClient()
+    try:
+        assert not getattr(client.session, "impersonate", None)
+        assert "User-Agent" in client.session.headers
+    finally:
+        client.close()
+
+
+def test_sbazar_consent_wall_retries_once_with_the_other_client(
+    temp_database: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    consent = "https://cmp.seznam.cz/nastaveni-souhlasu?return_url=x"
+    good = '<html><astro-island props="{}"></astro-island></html>'
+
+    class _Session:
+        def __init__(self, final_url: str, text: str) -> None:
+            self.final_url, self.text, self.calls = final_url, text, 0
+
+        def get(self, url: str, timeout: Any = None) -> Any:
+            self.calls += 1
+            return SimpleNamespace(status_code=200, url=self.final_url, text=self.text)
+
+        def close(self) -> None:
+            pass
+
+    walled = _Session(consent, "<title>Nastavení souhlasu</title>")
+    passing = _Session("https://www.sbazar.cz/143-notebooky", good)
+    client = scraper_sbazar.SbazarClient()
+    client.session = walled
+    monkeypatch.setattr(client, "_make_session", lambda: passing)
+
+    assert client.get_html("https://www.sbazar.cz/143-notebooky") == good
+    assert walled.calls == 1 and passing.calls == 1
+    assert client.session is passing and client._browser_like
 
 
 # ---------------------------------------------------------------------------
@@ -946,3 +984,26 @@ def test_coarse_card_end_time_keeps_the_precise_stored_one(temp_database: Path) 
     # A relist (end moved by days) still gets through.
     relisted = database.upsert_scraped_item(scraper_aukro._stable_partial_item(card(now + timedelta(days=9))))
     assert relisted["relisted"]
+
+
+def test_sbazar_detail_without_advert_data_is_not_marked_fetched(
+    temp_database: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 30.9.: the consent page was parsed as an advert without description,
+    # so a laptop "bez RAM a SSD" was judged by its title alone.
+    listing = scraper_sbazar.SbazarListing(
+        item_id="234451131", title='Dell Latitude 7390 | i5-8350U | 13,3" Full HD',
+        url="https://www.sbazar.cz/inzerat/234451131-dell", price=1000,
+        is_promoted=False, seller_id="251155750", seller_name="alse", category=None,
+    )
+    client = SimpleNamespace(
+        get_html=lambda url: "<title>Nastavení souhlasu</title>",
+        last_final_url="https://cmp.seznam.cz/nastaveni-souhlasu",
+    )
+    monkeypatch.setattr(scraper_sbazar.time, "sleep", lambda s: None)
+
+    scraper_sbazar._process_listings(client, [listing], 0)  # type: ignore[arg-type]
+
+    item = database.get_item_by_platform_item_id("sbazar", "234451131")
+    assert item is not None
+    assert not item.get("details_fetched_at")

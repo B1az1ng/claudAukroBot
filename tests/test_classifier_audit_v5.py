@@ -341,3 +341,24 @@ def test_untested():
 )
 def test_existing_benign_phrases_pass(description):
     assert _c("Lenovo ThinkPad T480 8GB 256GB", description).decision == "accept"
+
+
+# Real notified "deal" (30.9.): empty boxes, plural "krabičky" -------------
+
+def test_plural_empty_boxes_are_not_a_phone():
+    result = _c(
+        "Originální krabičky Apple iPhone – 12, 13 mini, SE, 7 Plus",
+        "Prodám originální prázdné krabičky od mobilních telefonů Apple iPhone.",
+    )
+    assert result.decision == "reject"
+
+
+@pytest.mark.parametrize(
+    "title, description",
+    [
+        ("iPhone 13 128GB + originální krabička", "Telefon plně funkční, krabička v ceně."),
+        ("iPhone 13 bez krabičky", "Plně funkční, jen krabičky nemám."),
+    ],
+)
+def test_phone_with_or_without_box_still_passes(title, description):
+    assert _c(title, description).decision == "accept"
