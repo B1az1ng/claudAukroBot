@@ -1007,3 +1007,19 @@ def test_sbazar_detail_without_advert_data_is_not_marked_fetched(
     item = database.get_item_by_platform_item_id("sbazar", "234451131")
     assert item is not None
     assert not item.get("details_fetched_at")
+
+
+def test_sbazar_session_carries_the_seznam_consent_cookie() -> None:
+    import base64
+
+    value = scraper_sbazar.tcf_consent_string(1_790_785_454)
+    raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    bits = "".join(format(byte, "08b") for byte in raw)
+    assert int(bits[:6], 2) == 2                      # TCF v2
+    assert int(bits[6:42], 2) == 17_907_854_540       # created, deciseconds
+
+    client = scraper_sbazar.SbazarClient()
+    try:
+        assert client.session.cookies.get("euconsent-v2")
+    finally:
+        client.close()

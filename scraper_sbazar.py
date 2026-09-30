@@ -16,6 +16,7 @@ sites the same way.
 
 from __future__ import annotations
 
+import base64
 import html as html_lib
 import json
 import logging
@@ -62,6 +63,41 @@ _HREF_RE = re.compile(r'href="([^"]+)"')
 
 
 CONSENT_WALL_HOST = "cmp.seznam.cz"
+CONSENT_COOKIE_DOMAINS = (".sbazar.cz", ".seznam.cz")
+
+
+def tcf_consent_string(now: float | None = None) -> str:
+    """A TCF v2 consent string ("euconsent-v2" cookie) with every purpose
+    accepted - what Seznam's consent page stores when "Souhlasím" is
+    clicked.  Without it every Sbazar page redirects to cmp.seznam.cz."""
+    deciseconds = int((time.time() if now is None else now) * 10)
+
+    def letters(code: str) -> str:
+        return "".join(format(ord(ch) - ord("A"), "06b") for ch in code)
+
+    bits = "".join((
+        format(2, "06b"),              # version
+        format(deciseconds, "036b"),   # created
+        format(deciseconds, "036b"),   # last updated
+        format(0, "012b"),             # CMP id
+        format(1, "012b"),             # CMP version
+        format(1, "06b"),              # consent screen
+        letters("CS"),                 # consent language
+        format(1, "012b"),             # vendor list version
+        format(4, "06b"),              # TCF policy version
+        "1", "0",                      # service specific, non-standard texts
+        "0" * 12,                      # special feature opt-ins
+        "1" * 24,                      # purpose consents
+        "0" * 24,                      # purpose legitimate interests
+        "0",                           # purpose one treatment
+        letters("CZ"),                 # publisher country
+        format(0, "016b"), "0",        # vendor consents: none, bitfield
+        format(0, "016b"), "0",        # vendor legitimate interests
+        format(0, "012b"),             # publisher restrictions
+    ))
+    bits += "0" * (-len(bits) % 8)
+    raw = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 SBAZAR_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -79,12 +115,19 @@ class SbazarClient(BazosClient):
     _browser_like = False
 
     def _make_session(self) -> requests.Session:
-        if self._browser_like:
-            return super()._make_session()
+        session = (
+            super()._make_session() if self._browser_like else self._plain_session()
+        )
+        consent = tcf_consent_string()
 
-        # No browser impersonation by default: Seznam sends a browser-looking
-        # client to its cookie-consent wall (cmp.seznam.cz) instead of the
-        # results, while this plain client gets the page itself.
+        for domain in CONSENT_COOKIE_DOMAINS:
+            session.cookies.set("euconsent-v2", consent, domain=domain)
+
+        return session
+
+    def _plain_session(self) -> requests.Session:
+        # No browser impersonation by default (the client that worked for
+        # days); the consent cookie is what gets past cmp.seznam.cz.
         return requests.Session(
             headers={
                 "User-Agent": SBAZAR_USER_AGENT,
