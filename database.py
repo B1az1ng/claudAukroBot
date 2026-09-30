@@ -292,6 +292,10 @@ def init_db() -> None:
                 ON scraped_items(normalized_model);
 
             CREATE INDEX IF NOT EXISTS
+                idx_scraped_items_last_seen
+                ON scraped_items(last_seen_at);
+
+            CREATE INDEX IF NOT EXISTS
                 idx_scraped_items_ends_at
                 ON scraped_items(ends_at);
 
@@ -1396,7 +1400,7 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
          covers every CPU/RAM/SSD of that model);
       4-6. the same three levels, automatic price.
     """
-    from normalizer import model_group_key, price_group_key
+    from normalizer import legacy_price_group_key, model_group_key, price_group_key
 
     use_auto = _auto_prices_enabled()
     model = model_group_key(key)
@@ -1407,11 +1411,15 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
     ))
     # A Pro/Max MacBook model now includes its RAM ("macbook pro 14 m1 pro
     # 16gb"); your earlier /price for "macbook pro 14 m1 pro" still counts.
-    # Only yours: an automatic price of all RAM sizes is what was wrong.
-    legacy = None
+    # Likewise a bare-CPU laptop group ("dell latitude 5400 i5") is now the
+    # model group.  Only yours: those automatic prices are what was wrong.
+    legacy_keys: set[str] = set()
     if model and model.startswith("macbook") and re.search(r" \d+gb$", model):
-        legacy = re.sub(r" \d+gb$", "", model)
-        keys.append(legacy)
+        legacy_keys.add(re.sub(r" \d+gb$", "", model))
+    old_group = legacy_price_group_key(key)
+    if old_group:
+        legacy_keys.add(old_group)
+    keys.extend(sorted(legacy_keys - set(keys)))
 
     with _connect() as conn:
         rows = {
@@ -1436,7 +1444,7 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
 
     for candidate in keys:
         row = rows.get(candidate)
-        if row is not None and candidate != legacy:
+        if row is not None and candidate not in legacy_keys:
             return row
 
     return None
@@ -1579,7 +1587,7 @@ def add_manual_price(
                 SELECT id, normalized_model
                 FROM scraped_items
                 WHERE normalized_model IS NOT NULL
-                  AND normalized_model LIKE ?
+                  AND normalized_model >= ? AND normalized_model < ?
                   AND status IN (
                       'waiting_manual_price',
                       'manual_price_requested',
@@ -1589,7 +1597,7 @@ def add_manual_price(
                       'near_miss_notified'
                   )
                 """,
-                (_group_like_prefix(key),),
+                _group_prefix_range(key),
             ).fetchall()
 
             reset_ids = [
@@ -2571,6 +2579,14 @@ def record_market_observation(
         )
 
 
+def _group_prefix_range(group_key: str) -> tuple[str, str]:
+    """(low, high) with ``low <= key < high`` == "key starts with the first
+    two tokens" - the same rows as _group_like_prefix but an index range
+    scan instead of a full-table LIKE (keys are lowercase ASCII)."""
+    head = " ".join(group_key.split()[:2])
+    return head, head[:-1] + chr(ord(head[-1]) + 1)
+
+
 def _group_like_prefix(group_key: str) -> str:
     """LIKE pattern selecting every key that may belong to a price group.
 
@@ -2625,10 +2641,10 @@ def get_market_samples(
                 """
                 SELECT platform, item_id, kind, price, seller, model_key, title
                 FROM market_observations
-                WHERE group_key LIKE ?
+                WHERE group_key >= ? AND group_key < ?
                   AND observed_at >= ?
                 """,
-                (_group_like_prefix(group_key), since),
+                (*_group_prefix_range(group_key), since),
             ).fetchall()
         else:
             observation_rows = conn.execute(
@@ -2651,7 +2667,6 @@ def get_market_samples(
             # "bazos:id:0", i.e. one seller.
             if str(sample.get("seller") or "").endswith(":id:0"):
                 sample["seller"] = None
-            sample.pop("model_key", None)
             samples[(row["platform"], row["item_id"], row["kind"])] = sample
 
         # New shop goods (condition "Nové") are not used-market prices.
@@ -2663,11 +2678,11 @@ def get_market_samples(
             WHERE buy_now_price IS NOT NULL
               AND buy_now_price > 0
               AND normalized_model IS NOT NULL
-              AND normalized_model LIKE ?
+              AND normalized_model >= ? AND normalized_model < ?
               AND last_seen_at >= ?
               AND (condition IS NULL OR condition NOT LIKE 'Nov%')
             """,
-            (_group_like_prefix(group_key), since),
+            (*_group_prefix_range(group_key), since),
         ).fetchall()
 
     for row in rows:
@@ -2698,6 +2713,7 @@ def get_market_samples(
             "price": int(row["buy_now_price"]),
             "seller": seller,
             "title": row["title"],
+            "model_key": row["normalized_model"],
         }
 
     return list(samples.values())
@@ -2938,7 +2954,7 @@ def upsert_auto_price(
             SELECT id, normalized_model
             FROM scraped_items
             WHERE normalized_model IS NOT NULL
-              AND normalized_model LIKE ?
+              AND normalized_model >= ? AND normalized_model < ?
               AND status IN (
                   'waiting_manual_price',
                   'manual_price_requested',
@@ -2949,7 +2965,7 @@ def upsert_auto_price(
               )
               AND {_STILL_LIVE_SQL}
             """,
-            (_group_like_prefix(group_key), since, _now_iso()),
+            (*_group_prefix_range(group_key), since, _now_iso()),
         ).fetchall()
 
         # A laptop MODEL price (see normalizer.model_group_key) re-opens
@@ -3205,6 +3221,53 @@ def cleanup_market_data(*, keep_days: int = 90) -> int:
         )
 
     return int(removed)
+
+
+# Statuses of listings still being worked on: never pruned.
+_PRUNE_KEEP_STATUSES = ("new", "auction_watch", "ready_to_notify")
+
+
+def prune_old_data(days: int = 60) -> dict[str, int]:
+    """Delete listings not seen for ``days`` days (except active ones:
+    new, auction_watch, *_ready) with their price history, notifications
+    and outbox rows, and unknown models not seen for ``days`` days.
+
+    No VACUUM (it locks the live database); freed pages are reused.
+    """
+    days = max(1, int(days))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    placeholders = ", ".join("?" for _ in _PRUNE_KEEP_STATUSES)
+    stale = f"""
+        SELECT id FROM scraped_items
+        WHERE last_seen_at < ?
+          AND status NOT IN ({placeholders})
+          AND status NOT LIKE '%\\_ready' ESCAPE '\\'
+    """
+    params = (cutoff, *_PRUNE_KEEP_STATUSES)
+    result: dict[str, int] = {}
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # price_history / notification_outbox cascade, but delete explicitly
+        # anyway (a connection without foreign_keys=ON would orphan them);
+        # notifications has no foreign key at all.
+        for table in ("price_history", "notification_outbox", "notifications"):
+            result[table] = conn.execute(
+                f"DELETE FROM {table} WHERE item_db_id IN ({stale})", params
+            ).rowcount
+        result["scraped_items"] = conn.execute(
+            f"DELETE FROM scraped_items WHERE id IN ({stale})", params
+        ).rowcount
+        result["unknown_models"] = conn.execute(
+            "DELETE FROM unknown_models WHERE last_seen_at < ?", (cutoff,)
+        ).rowcount
+        auto_vacuum = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
+
+    if auto_vacuum == 2:  # INCREMENTAL: cheap, returns free pages to the OS
+        with _connect() as conn:
+            conn.execute("PRAGMA incremental_vacuum")
+
+    return result
 
 
 def get_last_seen_by_platform() -> dict[str, datetime]:

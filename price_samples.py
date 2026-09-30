@@ -35,6 +35,22 @@ def title_fingerprint(title: Any) -> str | None:
     return folded if len(folded) >= DUPLICATE_TITLE_MIN_LENGTH else None
 
 
+def _short_fingerprint(title: Any) -> str | None:
+    """Folded title of any length (see title_fingerprint)."""
+    if not isinstance(title, str):
+        return None
+    folded = unicodedata.normalize("NFKD", title.casefold())
+    folded = "".join(char for char in folded if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", " ", folded).strip() or None
+
+
+def _seller_identity(seller: str | None) -> str | None:
+    """"bazos:name:petr" -> "name:petr" (comparable across platforms)."""
+    if not seller or ":name:" not in seller:
+        return None
+    return seller.split(":", 1)[1]
+
+
 def _words(fingerprint: str) -> frozenset[str]:
     return frozenset(fingerprint.split()) - _NOISE_WORDS
 
@@ -72,6 +88,7 @@ def one_price_per_seller(
     """
     by_seller: dict[str, list[int]] = {}
     seller_titles: dict[str, set[str]] = {}
+    seller_short: dict[str, set[tuple[str, str | None]]] = {}
     units: list[tuple[int, str | None, set[str]]] = []
 
     for sample in samples:
@@ -86,6 +103,11 @@ def one_price_per_seller(
             by_seller.setdefault(str(seller), []).append(price)
             if fingerprint:
                 seller_titles.setdefault(str(seller), set()).add(fingerprint)
+            short = _short_fingerprint(sample.get("title"))
+            if short and len(short) < DUPLICATE_TITLE_MIN_LENGTH:
+                seller_short.setdefault(str(seller), set()).add(
+                    (short.replace(" ", ""), sample.get("model_key"))
+                )
         else:
             units.append((price, None, {fingerprint} if fingerprint else set()))
 
@@ -96,8 +118,33 @@ def one_price_per_seller(
 
     kept: list[tuple[int, str | None, set[str]]] = []
 
+    def short_copy(price: int, seller: str | None, kept_price: int, kept_seller: str | None) -> bool:
+        """"iPhone 11" on Bazos and Sbazar at the same price: too short for
+        the title rule, but the same advert when the price is identical and
+        the seller name or the exact short title + model key match."""
+        if (
+            seller is None
+            or kept_seller is None
+            or _platform(seller) == _platform(kept_seller)
+            or price != kept_price
+        ):
+            return False
+        identity = _seller_identity(seller)
+        if identity is not None and identity == _seller_identity(kept_seller):
+            return True
+        mine = seller_short.get(seller, set())
+        theirs = seller_short.get(kept_seller, set())
+        return any(
+            title == other_title
+            and (model is None or other_model is None or model == other_model)
+            for title, model in mine
+            for other_title, other_model in theirs
+        )
+
     def duplicate(price: int, seller: str | None, titles: set[str]) -> bool:
         for kept_price, kept_seller, kept_titles in kept:
+            if short_copy(price, seller, kept_price, kept_seller):
+                return True
             if not titles or not kept_titles:
                 continue
             same_title = bool(titles & kept_titles)
