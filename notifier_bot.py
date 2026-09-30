@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 import telebot
+import urllib3
 from telebot import types
 
 import config
@@ -380,23 +381,102 @@ TELEGRAM_BACKOFF_MAX = 300.0
 _last_send_at = 0.0
 _telegram_pause_until = 0.0
 _telegram_backoff = 0.0
+# When the current pause began, and whether Telegram itself asked for it
+# (429 retry_after must be respected even by auction reminders).
+_telegram_pause_started = 0.0
+_telegram_rate_limited = False
+
+# An auction reminder cannot wait out a 5-minute outage pause: after this
+# many seconds of a pause it tries again (not after a 429).
+AUCTION_MAX_PAUSE = 30.0
+
+# A message Telegram keeps refusing (400 bad request, 403) is dropped after
+# this many attempts instead of being retried every few seconds forever.
+MAX_PERMANENT_FAILURES = 3
+_permanent_failures: dict[tuple[str, Any], int] = {}
 
 
-def _telegram_paused() -> bool:
-    return time.monotonic() < _telegram_pause_until
+def _telegram_paused(max_pause: float | None = None) -> bool:
+    now = time.monotonic()
+
+    if now >= _telegram_pause_until:
+        return False
+
+    if max_pause is None or _telegram_rate_limited:
+        return True
+
+    return now - _telegram_pause_started < max_pause
+
+
+def _telegram_error_code(exc: BaseException) -> int | None:
+    """HTTP-level error code of a Telegram API error (telebot's
+    ApiTelegramException / ApiHTTPException), None for anything else."""
+    code = getattr(exc, "error_code", None)
+
+    if isinstance(code, int):
+        return code
+
+    status = getattr(getattr(exc, "result", None), "status_code", None)
+
+    if isinstance(status, int) and status != 200:
+        return status
+
+    return None
+
+
+def _failed_before_delivery(exc: BaseException) -> bool:
+    """True when the message surely did NOT reach Telegram (connect/DNS
+    failure, 429, 4xx): it may be sent again.  False when it may have been
+    delivered (read timeout, connection aborted after the request, 5xx,
+    garbled answer): repeating it could send it twice."""
+    code = _telegram_error_code(exc)
+
+    if code is not None:
+        return code < 500
+
+    if getattr(exc, "result", None) is not None:
+        return False  # HTTP 200 with an unreadable body: probably delivered
+
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.SSLError,
+            requests.exceptions.ProxyError,
+        ),
+    ):
+        return True
+
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        # MaxRetryError(reason=NewConnectionError/NameResolutionError/
+        # ConnectTimeoutError): no connection was ever made.  A plain
+        # ProtocolError ("Connection aborted", reset) came after sending.
+        reason = getattr(exc.args[0] if exc.args else None, "reason", None)
+        return isinstance(reason, urllib3.exceptions.ConnectTimeoutError)
+
+    if isinstance(exc, requests.exceptions.RequestException):
+        return False
+
+    # Not a network error: raised before anything went out.
+    return True
 
 
 def _telegram_unavailable(exc: BaseException) -> float | None:
-    """Seconds to pause sending when ``exc`` means Telegram is unreachable
-    or rate-limits us; None for any other error (a bad message etc.)."""
+    """Seconds to pause sending when ``exc`` means Telegram is unreachable,
+    has an outage (5xx) or rate-limits us; None for any other error (a bad
+    message etc.)."""
     global _telegram_pause_until, _telegram_backoff
+    global _telegram_pause_started, _telegram_rate_limited
 
     retry_after: float | None = None
+    code = _telegram_error_code(exc)
 
-    if getattr(exc, "error_code", None) == 429:
+    if code == 429:
         result = getattr(exc, "result_json", None) or {}
         parameters = result.get("parameters") if isinstance(result, dict) else None
         retry_after = float((parameters or {}).get("retry_after") or 5)
+    elif code is not None and code >= 500:
+        pass
     elif not isinstance(exc, requests.exceptions.RequestException):
         return None
 
@@ -405,13 +485,30 @@ def _telegram_unavailable(exc: BaseException) -> float | None:
         if retry_after is None
         else min(TELEGRAM_BACKOFF_MAX, retry_after + 1)
     )
-    _telegram_pause_until = time.monotonic() + _telegram_backoff
+    _telegram_pause_started = time.monotonic()
+    _telegram_pause_until = _telegram_pause_started + _telegram_backoff
+    _telegram_rate_limited = retry_after is not None
     return _telegram_backoff
 
 
-def _log_send_failure(what: str, item: dict[str, Any], exc: BaseException) -> bool:
+def _permanent_telegram_error(exc: BaseException) -> bool:
+    code = _telegram_error_code(exc)
+    return code is not None and 400 <= code < 500 and code != 429
+
+
+def _log_send_failure(
+    what: str,
+    item: dict[str, Any],
+    exc: BaseException,
+    *,
+    give_up: Any = None,
+) -> bool:
     """Log a failed send.  True when the cycle should stop (Telegram down or
-    rate limit): one line instead of a traceback per queued message."""
+    rate limit): one line instead of a traceback per queued message.
+
+    A message Telegram refuses (400/403) is logged in one line; after
+    MAX_PERMANENT_FAILURES the listing is dropped (``give_up``, default:
+    status "ignored")."""
     pause = _telegram_unavailable(exc)
 
     if pause is not None:
@@ -423,8 +520,93 @@ def _log_send_failure(what: str, item: dict[str, Any], exc: BaseException) -> bo
         )
         return True
 
+    if _permanent_telegram_error(exc):
+        key = (what, item.get("id"))
+        attempts = _permanent_failures.get(key, 0) + 1
+        _permanent_failures[key] = attempts
+
+        if attempts < MAX_PERMANENT_FAILURES:
+            logger.warning(
+                "Telegram refused %s notification db_id=%r (%d/%d): %s",
+                what, item.get("id"), attempts, MAX_PERMANENT_FAILURES,
+                str(exc)[:160],
+            )
+            return False
+
+        _permanent_failures.pop(key, None)
+        logger.error(
+            "Telegram refused %s notification db_id=%r %d times; dropped: %s",
+            what, item.get("id"), attempts, str(exc)[:160],
+        )
+        try:
+            if give_up is not None:
+                give_up()
+            else:
+                _set_status(item, "ignored")
+        except Exception:
+            logger.exception("Could not drop db_id=%r", item.get("id"))
+        return False
+
     logger.exception("Failed %s notification for db_id=%r", what, item.get("id"))
     return False
+
+
+def _set_status(item: dict[str, Any], status: str) -> None:
+    """Status write guarded by the snapshot's revision: a listing changed
+    meanwhile (a price cut stored by a scraper) goes back to analysis
+    instead of being overwritten with a decision about the old price."""
+    db_id = int(item["id"])
+    revision = item.get("revision")
+
+    if revision is None:
+        database.update_item_status(db_id, status)
+        return
+
+    database.set_item_status_if_unchanged(db_id, status, int(revision))
+
+
+def _send_reserved(
+    bot: telebot.TeleBot,
+    text: str,
+    *,
+    item: dict[str, Any],
+    kind: str,
+    dedupe_key: str,
+    model_group: str | None = None,
+    price: int | None = None,
+) -> types.Message | None:
+    """Record the notification, THEN send it.
+
+    Sending first and recording afterwards sent a message twice whenever
+    the answer was lost (read timeout) or the database was locked.  None
+    when the notification already exists (sent before)."""
+    db_id = int(item["id"])
+
+    if not database.reserve_notification(
+        db_id, kind, dedupe_key, model_group=model_group, price=price
+    ):
+        return None
+
+    try:
+        message = _send_html(bot, text, item=item)
+    except Exception as exc:
+        if _failed_before_delivery(exc):
+            database.delete_notification(db_id, kind, dedupe_key)
+        else:
+            logger.warning(
+                "%s db_id=%d may have been delivered (%s); not repeated",
+                kind, db_id, type(exc).__name__,
+            )
+        raise
+
+    try:
+        database.set_notification_message_id(
+            db_id, kind, dedupe_key, message.message_id
+        )
+    except Exception:
+        logger.warning("Message id of %s db_id=%d not stored", kind, db_id)
+
+    return message
 
 
 def _send_html(
@@ -435,7 +617,7 @@ def _send_html(
     model_key: str | None = None,
     markup: types.InlineKeyboardMarkup | None = None,
 ) -> types.Message:
-    global _last_send_at, _telegram_backoff
+    global _last_send_at, _telegram_backoff, _telegram_pause_until
 
     kwargs: dict[str, Any] = {
         "parse_mode": "HTML",
@@ -459,6 +641,8 @@ def _send_html(
     )
     _last_send_at = time.monotonic()
     _telegram_backoff = 0.0
+    # A reminder sent during a pause proves Telegram is back.
+    _telegram_pause_until = 0.0
     return message
 
 
@@ -1534,17 +1718,25 @@ def _condition_text(item: dict[str, Any]) -> str:
 
 def _sold_price_text(market_price: int, total_cost: int) -> str:
     """Profit if the device sells SOLD_PRICE_DISCOUNT below the market
-    estimate (asking prices are higher than real sale prices)."""
+    estimate (asking prices are higher than real sale prices).
+
+    ``market_price`` is the decision price, which already includes
+    DECISION_PRICE_FACTOR: same maths as arbitrage_engine.realistic_profit,
+    the discount is not applied twice."""
     discount = float(getattr(config, "SOLD_PRICE_DISCOUNT", 0.0) or 0.0)
 
     if discount <= 0 or market_price <= 0:
         return ""
 
-    sale = int(market_price * (1 - discount)) // 100 * 100
+    factor = float(getattr(config, "DECISION_PRICE_FACTOR", 1.0) or 1.0)
+    sale = int(market_price / factor * (1 - discount)) if factor > 0 else market_price
     profit = sale - calculate_selling_cost(sale) - total_cost
+    minimum = int(getattr(config, "NEAR_MISS_MIN_REAL_PROFIT", 0) or 0)
     return (
-        f"Если продать на {round(discount * 100)}% дешевле ({_money(sale)}): "
-        f"прибыль <b>{_money(profit)}</b>\n"
+        f"Если продать на {round(discount * 100)}% дешевле ({_money(sale // 100 * 100)}): "
+        f"прибыль <b>{_money(profit)}</b>"
+        + (" ⚠️ тонкая маржа" if minimum > 0 and profit < minimum else "")
+        + "\n"
     )
 
 
@@ -1695,60 +1887,40 @@ def _build_deal_message(
 SAME_SELLER_REPEAT_HOURS = 24
 
 
+def _model_group(model: Any) -> str | None:
+    model = str(model or "")
+    return (model_group_key(model) or price_group_key(model) or model) if model else None
+
+
 def _same_seller_model_announced(item: dict[str, Any], kind: str) -> bool:
-    seller_id = str(item.get("seller_id") or "").strip()
-    seller_name = str(item.get("seller_name") or "").strip()
-    model = str(item.get("normalized_model") or "")
+    """Seller identity: database.notification_seller_match (an account id,
+    a name only on Aukro).  Model group and price are the ones stored when
+    the other message was sent (the listing may be re-keyed since)."""
+    group = _model_group(item.get("normalized_model"))
     price = item.get("buy_now_price")
 
-    if not (seller_id or seller_name) or not model or price is None:
+    if not group or price is None:
         return False
 
-    group = model_group_key(model) or price_group_key(model) or model
     since = (
         datetime.now(timezone.utc) - timedelta(hours=SAME_SELLER_REPEAT_HOURS)
     ).isoformat()
 
     try:
-        rows = _recent_same_seller_rows(item, kind, since, seller_id, seller_name)
+        rows = database.get_recent_seller_notifications(item, (kind,), since)
     except Exception:
         logger.debug("Same-seller check failed for db_id=%r", item.get("id"), exc_info=True)
         return False
 
     for row in rows:
-        other = str(row["normalized_model"] or "")
-        other_group = model_group_key(other) or price_group_key(other) or other
+        other_group = row.get("model_group") or _model_group(row.get("normalized_model"))
+        other_price = row.get("price") if row.get("model_group") else row.get("buy_now_price")
         if other_group == group and (
-            row["buy_now_price"] is None or int(price) >= int(row["buy_now_price"])
+            other_price is None or int(price) >= int(other_price)
         ):
             return True
 
     return False
-
-
-def _recent_same_seller_rows(
-    item: dict[str, Any], kind: str, since: str, seller_id: str, seller_name: str
-) -> list[Any]:
-    with database._connect() as conn:
-        return conn.execute(
-            """
-            SELECT s.normalized_model, s.buy_now_price
-            FROM notifications n
-            JOIN scraped_items s ON s.id = n.item_db_id
-            WHERE n.kind = ?
-              AND n.sent_at >= ?
-              AND s.id != ?
-              AND s.platform = ?
-              AND (
-                    (? != '' AND s.seller_id = ?)
-                 OR (? != '' AND s.seller_name = ?)
-              )
-            """,
-            (
-                kind, since, int(item["id"]), item.get("platform"),
-                seller_id, seller_id, seller_name, seller_name,
-            ),
-        ).fetchall()
 
 
 # A listing not seen by a scraper for this long is probably sold: it is not
@@ -1782,50 +1954,24 @@ def _too_old_to_announce(item: dict[str, Any]) -> bool:
 
 
 def _seller_quota_used(item: dict[str, Any]) -> bool:
-    seller_id = str(item.get("seller_id") or "").strip()
-    seller_name = str(item.get("seller_name") or "").strip()
-
-    if not (seller_id or seller_name):
-        return False
-
     since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
 
     try:
-        with database._connect() as conn:
-            count = conn.execute(
-                """
-                SELECT COUNT(*)
-                FROM notifications n
-                JOIN scraped_items s ON s.id = n.item_db_id
-                WHERE n.sent_at >= ?
-                  AND n.kind IN ('deal', 'near_miss', 'candidate')
-                  AND s.id != ?
-                  AND s.platform = ?
-                  AND (
-                        (? != '' AND s.seller_id = ?)
-                     OR (? != '' AND s.seller_name = ?)
-                  )
-                """,
-                (
-                    since, int(item["id"]), item.get("platform"),
-                    seller_id, seller_id, seller_name, seller_name,
-                ),
-            ).fetchone()[0]
+        rows = database.get_recent_seller_notifications(
+            item,
+            (DEAL_NOTIFICATION_KIND, NEAR_MISS_NOTIFICATION_KIND, CANDIDATE_NOTIFICATION_KIND),
+            since,
+        )
     except Exception:
         return False
 
-    return int(count) >= SELLER_MESSAGES_PER_HOUR
+    return len(rows) >= SELLER_MESSAGES_PER_HOUR
 
 
 def _finish_status(item: dict[str, Any], status: str) -> None:
     """Set the status after a message; a listing changed meanwhile (price
     cut stored by a scraper while we were sending) goes back to analysis."""
-    db_id = int(item["id"])
-    database.update_item_status(db_id, status)
-
-    revision = item.get("revision")
-    if revision is not None:
-        database.reopen_if_changed(db_id, int(revision))
+    _set_status(item, status)
 
 
 def _scam_warning_text(item: dict[str, Any]) -> str:
@@ -1856,8 +2002,8 @@ def _process_ready_deal(
         )
         or not model_key.strip()
     ):
-        database.update_item_status(
-            db_id,
+        _set_status(
+            item,
             "manual_review",
         )
         return
@@ -1865,7 +2011,7 @@ def _process_ready_deal(
     # Telegram may have been unreachable for a while: do not announce a
     # listing that disappeared from the site in the meantime.
     if _is_stale(item):
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     reference = (
@@ -1875,8 +2021,8 @@ def _process_ready_deal(
     )
 
     if reference is None:
-        database.update_item_status(
-            db_id,
+        _set_status(
+            item,
             "waiting_manual_price",
         )
         return
@@ -1888,13 +2034,13 @@ def _process_ready_deal(
             item,
             reference,
         ):
-            database.update_item_status(
-                db_id,
+            _set_status(
+                item,
                 "auction_watch",
             )
         else:
-            database.update_item_status(
-                db_id,
+            _set_status(
+                item,
                 "ignored",
             )
 
@@ -1912,13 +2058,13 @@ def _process_ready_deal(
             item,
             reference,
         ):
-            database.update_item_status(
-                db_id,
+            _set_status(
+                item,
                 "auction_watch",
             )
         else:
-            database.update_item_status(
-                db_id,
+            _set_status(
+                item,
                 "ignored",
             )
 
@@ -1931,8 +2077,8 @@ def _process_ready_deal(
     )
 
     if _deal_already_announced(db_id, item):
-        database.update_item_status(
-            db_id,
+        _set_status(
+            item,
             "deal_notified",
         )
         return
@@ -1943,12 +2089,12 @@ def _process_ready_deal(
         )
     ):
         logger.info("Deal db_id=%d skipped: already announced (same seller / candidate)", db_id)
-        database.update_item_status(db_id, "deal_notified")
+        _set_status(item, "deal_notified")
         return
 
     if _too_old_to_announce(item):
         logger.info("Deal db_id=%d not announced: not seen for %d h", db_id, NOTIFY_MAX_AGE_HOURS)
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     if _seller_quota_used(item):
@@ -1970,22 +2116,22 @@ def _process_ready_deal(
         previous_price=min(_announced_deal_prices(db_id), default=None),
     )
 
-    sent_message = _send_html(
+    # Recorded before the send (see _send_reserved): a lost answer or a
+    # locked database never sends the deal twice.
+    sent_message = _send_reserved(
         bot,
         text,
         item=item,
-    )
-
-    # Record before status. If status update fails, next worker cycle sees
-    # the notification record and will not send the deal twice.
-    database.record_notification(
-        db_id,
-        DEAL_NOTIFICATION_KIND,
-        dedupe_key,
-        sent_message.message_id,
+        kind=DEAL_NOTIFICATION_KIND,
+        dedupe_key=dedupe_key,
+        model_group=_model_group(model_key),
+        price=int(item["buy_now_price"]),
     )
 
     _finish_status(item, "deal_notified")
+
+    if sent_message is None:
+        return
 
     logger.info(
         (
@@ -2017,8 +2163,8 @@ def process_ready_deals(
             )
 
         except Exception as exc:
-            # Crucially: status remains ready_to_notify if send_message
-            # fails, so the worker can retry later.
+            # Status remains ready_to_notify when the send failed before
+            # delivery, so the worker can retry later.
             if _log_send_failure("deal", item, exc):
                 break
 
@@ -2084,25 +2230,25 @@ def _process_near_miss(
     model_key = item.get("normalized_model")
 
     if _is_stale(item) or not model_key or item.get("buy_now_price") is None:
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     reference = database.get_reference_price(model_key)
 
     if reference is None:
-        database.update_item_status(db_id, "new")
+        _set_status(item, "new")
         return
 
     analysis = calculate_fixed_deal(item, reference)
 
     if analysis.is_interesting:
-        database.update_item_status(db_id, "ready_to_notify")
+        _set_status(item, "ready_to_notify")
         return
 
     target = near_miss_alert_price(item, analysis, reference)
 
     if target is None:
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     dedupe_key = f"near_miss:{item['buy_now_price']}"
@@ -2110,11 +2256,11 @@ def _process_near_miss(
     if database.was_notification_sent(
         db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key
     ) or _same_seller_model_announced(item, NEAR_MISS_NOTIFICATION_KIND):
-        database.update_item_status(db_id, "near_miss_notified")
+        _set_status(item, "near_miss_notified")
         return
 
     if _too_old_to_announce(item):
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     if _seller_quota_used(item):
@@ -2128,9 +2274,10 @@ def _process_near_miss(
             {**item, "buy_now_price": target}, reference
         ),
     )
-    sent_message = _send_html(bot, text, item=item)
-    database.record_notification(
-        db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
+    _send_reserved(
+        bot, text, item=item, kind=NEAR_MISS_NOTIFICATION_KIND,
+        dedupe_key=dedupe_key, model_group=_model_group(model_key),
+        price=int(item["buy_now_price"]),
     )
     _finish_status(item, "near_miss_notified")
 
@@ -2202,12 +2349,12 @@ def _process_candidate(
     model_key = item.get("normalized_model")
 
     if _is_stale(item) or not model_key or item.get("buy_now_price") is None:
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     # A price appeared meanwhile: a regular analysis instead.
     if database.get_reference_price(model_key) is not None:
-        database.update_item_status(db_id, "new")
+        _set_status(item, "new")
         return
 
     candidate = laptop_candidate(item, model_key)
@@ -2215,7 +2362,7 @@ def _process_candidate(
     if candidate is None:
         # No longer a candidate: the engine decides what else it is (a price
         # request, ignore) instead of dropping it here.
-        database.update_item_status(db_id, "new")
+        _set_status(item, "new")
         return
 
     dedupe_key = f"candidate:{item['buy_now_price']}"
@@ -2223,19 +2370,20 @@ def _process_candidate(
     if database.was_notification_sent(
         db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key
     ) or _same_seller_model_announced(item, CANDIDATE_NOTIFICATION_KIND):
-        database.update_item_status(db_id, "candidate_notified")
+        _set_status(item, "candidate_notified")
         return
 
     if _too_old_to_announce(item):
-        database.update_item_status(db_id, "ignored")
+        _set_status(item, "ignored")
         return
 
     if _seller_quota_used(item):
         return
 
-    sent_message = _send_html(bot, _build_candidate_message(item, candidate), item=item)
-    database.record_notification(
-        db_id, CANDIDATE_NOTIFICATION_KIND, dedupe_key, sent_message.message_id
+    _send_reserved(
+        bot, _build_candidate_message(item, candidate), item=item,
+        kind=CANDIDATE_NOTIFICATION_KIND, dedupe_key=dedupe_key,
+        model_group=_model_group(model_key), price=int(item["buy_now_price"]),
     )
     _finish_status(item, "candidate_notified")
 
@@ -2350,31 +2498,20 @@ def _process_manual_review(
         REVIEW_NOTIFICATION_KIND,
         dedupe_key,
     ):
-        database.update_item_status(
-            db_id,
-            "review_notified",
-        )
+        _set_status(item, "review_notified")
         return
 
-    sent_message = _send_html(
+    _send_reserved(
         bot,
         _build_manual_review_message(
             item
         ),
         item=item,
+        kind=REVIEW_NOTIFICATION_KIND,
+        dedupe_key=dedupe_key,
     )
 
-    database.record_notification(
-        db_id,
-        REVIEW_NOTIFICATION_KIND,
-        dedupe_key,
-        sent_message.message_id,
-    )
-
-    database.update_item_status(
-        db_id,
-        "review_notified",
-    )
+    _set_status(item, "review_notified")
 
 
 def process_manual_reviews(
@@ -2401,20 +2538,18 @@ def process_manual_reviews(
         return len(items)
 
     for item in items:
+        if _telegram_paused():
+            break
+
         try:
             _process_manual_review(
                 bot,
                 item,
             )
 
-        except Exception:
-            logger.exception(
-                (
-                    "Failed manual-review notification "
-                    "for db_id=%r"
-                ),
-                item.get("id"),
-            )
+        except Exception as exc:
+            if _log_send_failure("manual-review", item, exc):
+                break
 
     return len(items)
 
@@ -2727,8 +2862,8 @@ def _process_auction_outbox_row(
             item_db_id
         )
 
-        database.update_item_status(
-            item_db_id,
+        _set_status(
+            item,
             "ignored",
         )
 
@@ -2761,8 +2896,8 @@ def _process_auction_outbox_row(
             item_db_id
         )
 
-        database.update_item_status(
-            item_db_id,
+        _set_status(
+            item,
             "waiting_manual_price",
         )
 
@@ -2792,8 +2927,8 @@ def _process_auction_outbox_row(
             item_db_id
         )
 
-        database.update_item_status(
-            item_db_id,
+        _set_status(
+            item,
             "ignored",
         )
 
@@ -2871,26 +3006,24 @@ def _process_auction_outbox_row(
         remaining_seconds=remaining_seconds,
     )
 
-    sent_message = _send_html(
+    # Important order:
+    # 1. durable notification dedupe record (reserved before the send)
+    # 2. actual Telegram send
+    # 3. mark outbox completed
+    sent_message = _send_reserved(
         bot,
         text,
         item=item,
-    )
-
-    # Important order:
-    # 1. actual Telegram send
-    # 2. durable notification dedupe record
-    # 3. mark outbox completed
-    database.record_notification(
-        item_db_id,
-        kind,
-        dedupe_key,
-        sent_message.message_id,
+        kind=kind,
+        dedupe_key=dedupe_key,
     )
 
     database.mark_notification_outbox_sent(
         outbox_id
     )
+
+    if sent_message is None:
+        return
 
     logger.info(
         (
@@ -2915,21 +3048,27 @@ def process_auction_outbox(
     )
 
     for row in rows:
+        # Reminders get a shorter pause than deals (AUCTION_MAX_PAUSE).
+        if _telegram_paused(AUCTION_MAX_PAUSE):
+            break
+
         try:
             _process_auction_outbox_row(
                 bot,
                 row,
             )
 
-        except Exception:
-            # Outbox stays pending and will be retried.
-            logger.exception(
-                (
-                    "Failed to process notification "
-                    "outbox id=%r"
-                ),
-                row.get("id"),
-            )
+        except Exception as exc:
+            # Outbox stays pending and will be retried (after a pause when
+            # Telegram is down; a refused message is retired).
+            outbox_id = row.get("id")
+            if _log_send_failure(
+                "auction",
+                {"id": row.get("item_db_id")},
+                exc,
+                give_up=lambda: database.mark_notification_outbox_sent(int(outbox_id)),
+            ):
+                break
 
     return len(rows)
 
@@ -3020,15 +3159,25 @@ def check_scraper_health(
 def _maybe_check_scraper_health(bot: telebot.TeleBot) -> None:
     global _last_health_check
 
-    if time.monotonic() - _last_health_check < HEALTH_CHECK_INTERVAL_SECONDS:
+    if (
+        time.monotonic() - _last_health_check < HEALTH_CHECK_INTERVAL_SECONDS
+        or _telegram_paused()
+    ):
         return
 
     _last_health_check = time.monotonic()
 
     try:
         check_scraper_health(bot)
-    except Exception:
-        logger.exception("Scraper health check failed")
+    except Exception as exc:
+        pause = _telegram_unavailable(exc)
+        if pause is not None:
+            logger.warning(
+                "Scraper health message not sent (%s); pausing sends for %.0f s",
+                type(exc).__name__, pause,
+            )
+        else:
+            logger.exception("Scraper health check failed")
 
 
 # ---------------------------------------------------------------------------
@@ -3134,17 +3283,25 @@ def maybe_send_daily_summary(
     local = now.astimezone(PRAGUE_TIMEZONE)
     today = local.date().isoformat()
 
-    if local.hour < hour or database.get_state(DAILY_SUMMARY_STATE_KEY) == today:
+    if (
+        local.hour < hour
+        or _telegram_paused()
+        or database.get_state(DAILY_SUMMARY_STATE_KEY) == today
+    ):
         return False
 
     # Mark first: a failing send must not turn into a message every cycle
     # (the worker pauses on a Telegram outage and tries again afterwards).
     previous = database.get_state(DAILY_SUMMARY_STATE_KEY)
+    text = build_daily_summary(now)
     database.set_state(DAILY_SUMMARY_STATE_KEY, today)
     try:
-        _send_html(bot, build_daily_summary(now))
+        _send_html(bot, text)
     except Exception as exc:
-        if _telegram_unavailable(exc) is not None:
+        _telegram_unavailable(exc)
+        # Only a send that surely never reached Telegram is repeated; a
+        # read timeout may have delivered it already.
+        if _failed_before_delivery(exc):
             database.set_state(DAILY_SUMMARY_STATE_KEY, previous or "")
         raise
     return True
@@ -3154,6 +3311,9 @@ def run_worker_cycle(
     bot: telebot.TeleBot,
 ) -> None:
     if _telegram_paused():
+        # A reminder cannot wait out a long outage pause.
+        if not _telegram_paused(AUCTION_MAX_PAUSE):
+            process_auction_outbox(bot)
         return
 
     # Auctions are most time-sensitive.

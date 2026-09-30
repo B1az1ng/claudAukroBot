@@ -275,6 +275,11 @@ def init_db() -> None:
                 telegram_message_id INTEGER,
                 sent_at TIMESTAMP NOT NULL,
 
+                -- Model group and price at send time: market_builder
+                -- re-keys models later, the listing's price changes.
+                model_group TEXT,
+                price INTEGER,
+
                 UNIQUE(item_db_id, kind, dedupe_key)
             );
 
@@ -452,6 +457,21 @@ def init_db() -> None:
             # immediately populate it via upsert_scraped_item().
             conn.execute(
                 "ALTER TABLE scraped_items ADD COLUMN url TEXT"
+            )
+
+        notification_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(notifications)"
+            ).fetchall()
+        }
+        if "model_group" not in notification_columns:
+            conn.execute(
+                "ALTER TABLE notifications ADD COLUMN model_group TEXT"
+            )
+        if "price" not in notification_columns:
+            conn.execute(
+                "ALTER TABLE notifications ADD COLUMN price INTEGER"
             )
 
     _migrate(SCHEMA_VERSION)
@@ -1250,6 +1270,37 @@ def reopen_if_changed(
         )
 
     return cursor.rowcount > 0
+
+
+def set_item_status_if_unchanged(
+    db_id: int,
+    status: ItemStatus,
+    revision: int,
+) -> bool:
+    """Set ``status`` only when the listing still has ``revision``.
+
+    A listing changed since the snapshot was read (a price cut stored by a
+    scraper) goes back to analysis ("new") instead of being overwritten
+    with a decision about the old data.  True when ``status`` was written.
+    """
+    _validate_positive_id(db_id, "db_id")
+    _validate_status(status)
+
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT revision FROM scraped_items WHERE id = ?", (db_id,)
+        ).fetchone()
+
+        if row is None:
+            raise KeyError(f"scraped item {db_id} does not exist")
+
+        unchanged = int(row["revision"]) == int(revision)
+        conn.execute(
+            "UPDATE scraped_items SET status = ? WHERE id = ?",
+            (status if unchanged else "new", db_id),
+        )
+
+    return unchanged
 
 
 def set_normalized_model(
@@ -2179,6 +2230,134 @@ def record_notification(
                 _utc_now(),
             ),
         )
+
+
+def reserve_notification(
+    item_db_id: int,
+    kind: str,
+    dedupe_key: str,
+    *,
+    model_group: str | None = None,
+    price: int | None = None,
+) -> bool:
+    """Record a notification BEFORE it is sent (no message id yet).
+
+    False when it already exists: it was sent, or a send whose delivery is
+    unknown (read timeout) - never repeated.  A send that surely failed
+    before delivery removes the row again (delete_notification).
+    """
+    _validate_positive_id(item_db_id, "item_db_id")
+    _validate_non_empty_string(kind, "kind")
+    _validate_non_empty_string(dedupe_key, "dedupe_key")
+
+    with _connect() as conn:
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO notifications (
+                item_db_id, kind, dedupe_key, telegram_message_id,
+                sent_at, model_group, price
+            )
+            VALUES (?, ?, ?, NULL, ?, ?, ?)
+            """,
+            (
+                item_db_id,
+                kind.strip(),
+                dedupe_key.strip(),
+                _utc_now(),
+                model_group,
+                None if price is None else int(price),
+            ),
+        )
+
+    return cursor.rowcount > 0
+
+
+def set_notification_message_id(
+    item_db_id: int,
+    kind: str,
+    dedupe_key: str,
+    telegram_message_id: int,
+) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            UPDATE notifications SET telegram_message_id = ?
+            WHERE item_db_id = ? AND kind = ? AND dedupe_key = ?
+            """,
+            (int(telegram_message_id), item_db_id, kind.strip(), dedupe_key.strip()),
+        )
+
+
+def delete_notification(
+    item_db_id: int,
+    kind: str,
+    dedupe_key: str,
+) -> None:
+    """Undo a reservation whose send surely never reached Telegram."""
+    with _connect() as conn:
+        conn.execute(
+            """
+            DELETE FROM notifications
+            WHERE item_db_id = ? AND kind = ? AND dedupe_key = ?
+            """,
+            (item_db_id, kind.strip(), dedupe_key.strip()),
+        )
+
+
+def notification_seller_match(
+    platform: Any, seller_id: Any, seller_name: Any
+) -> tuple[str, str] | None:
+    """(column, value) identifying one seller, or None when unknown.
+
+    A real account id (Bazos id 0 = every unregistered seller); a name only
+    on Aukro, where it is a unique login - on Bazos 50+ "Martin"s share it.
+    """
+    seller_id = str(seller_id or "").strip()
+    seller_name = str(seller_name or "").strip()
+
+    if seller_id.strip("0"):
+        return "seller_id", seller_id
+
+    if seller_name and str(platform or "").lower() == "aukro":
+        return "seller_name", seller_name
+
+    return None
+
+
+def get_recent_seller_notifications(
+    item: dict[str, Any],
+    kinds: tuple[str, ...],
+    since: str,
+) -> list[dict[str, Any]]:
+    """Notifications of ``kinds`` since ``since`` about OTHER listings of the
+    same seller on the same platform (see notification_seller_match)."""
+    match = notification_seller_match(
+        item.get("platform"), item.get("seller_id"), item.get("seller_name")
+    )
+
+    if match is None:
+        return []
+
+    column, value = match
+    marks = ", ".join("?" for _ in kinds)
+
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT n.kind, n.model_group, n.price,
+                   s.normalized_model, s.buy_now_price
+            FROM notifications n
+            JOIN scraped_items s ON s.id = n.item_db_id
+            WHERE n.kind IN ({marks})
+              AND n.sent_at >= ?
+              AND s.id != ?
+              AND s.platform = ?
+              AND s.{column} = ?
+            """,
+            (*kinds, since, int(item["id"]), item.get("platform"), value),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------
