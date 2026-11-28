@@ -107,7 +107,7 @@ def normalize_text(text: str) -> str:
     # 512 GB storage. Expand it before generic slash removal so the
     # hardware extractor does not lose the RAM value.
     value = re.sub(
-        r"\b(8|12|16|24|32|48|64)\s*/\s*"
+        r"\b(8|12|16|18|24|32|36|48|64)\s*/\s*"
         r"(128|256|512|1000|1024|2000|2048)\s*(?:gb|g)\b",
         lambda match: f"{match.group(1)}gb {match.group(2)}gb",
         value,
@@ -116,13 +116,13 @@ def normalize_text(text: str) -> str:
     # Bare "16/512" (no unit) is the same shorthand; the pair of values is
     # specific enough (first = typical RAM, second = typical SSD).
     value = re.sub(
-        r"\b(8|16|24|32|64)\s*/\s*(128|256|512|1024|2048)\b(?!\s*(?:gb|g|tb|mb|mhz))",
+        r"\b(8|16|18|24|32|36|64)\s*/\s*(128|256|512|1024|2048)\b(?!\s*(?:gb|g|tb|mb|mhz))",
         lambda match: f"{match.group(1)}gb {match.group(2)}gb",
         value,
         flags=re.IGNORECASE,
     )
     value = re.sub(
-        r"\b(8|12|16|24|32|48|64)\s*/\s*(1|2|4)\s*tb\b",
+        r"\b(8|12|16|18|24|32|36|48|64)\s*/\s*(1|2|4)\s*tb\b",
         lambda match: f"{match.group(1)}gb {match.group(2)}tb",
         value,
         flags=re.IGNORECASE,
@@ -421,6 +421,35 @@ def _extract_ram_storage(
     if storage == ram:
         storage = None
 
+    # Unit left out next to its label: "32 GB RAM 512 SSD", "SSD 256",
+    # "16 RAM".  Only typical values, never a number glued to MB/MHz/GB.
+    if storage is None:
+        match = re.search(
+            r"(?<![\w.])(120|128|240|250|256|480|500|512|1000|1024|2000|2048)"
+            r"\s*(?:ssd|nvme|hdd)\b"
+            # "SSD 512" - but not "1,5 TB SSD, 240 Hz": a label that already
+            # has its capacity, or a number that is a refresh rate.
+            r"|(?<!gb )(?<!tb )\b(?:ssd|nvme)\s*"
+            r"(120|128|240|250|256|480|500|512|1000|1024|2000|2048)"
+            r"\b(?!\s*(?:mb|mhz|gb|tb|hz|fps)\b)",
+            text,
+        )
+        if match:
+            storage = _canonical_capacity(int(match.group(1) or match.group(2)), "gb")
+
+    if ram is None:
+        match = re.search(
+            r"(?<![\w.])(4|8|12|16|18|24|32|36|48|64)\s*(?:ram|pamet)\b"
+            r"|\b(?:ram|pamet)\s*(4|8|12|16|18|24|32|36|48|64)"
+            r"\b(?!\s*(?:mb|mhz|gb|tb|\d|x))",
+            text,
+        )
+        if match:
+            ram = f"{match.group(1) or match.group(2)}gb"
+
+    if storage == ram:
+        storage = None
+
     return ram, storage
 
 
@@ -709,6 +738,17 @@ def _normalize_iphone(
 
     storage = _iphone_storage(text)
 
+    if storage is None:
+        # "iPhone 14 Pro 128 zlatý", "iPhone 18 Pro Max 256 Black": the
+        # storage right after the model, written without "GB".
+        model_end = match.end() + (nearby_match.end() if nearby_match else 0)
+        bare = re.match(
+            r"\s*(64|128|256|512)\b(?!\s*(?:mb|kb|mah|hz|mm|kc|czk|[.,]\d|%|x\b))",
+            text[model_end:],
+        )
+        if bare:
+            storage = f"{bare.group(1)}gb"
+
     if storage:
         parts.append(storage)
 
@@ -727,10 +767,80 @@ _IPAD_GENERATION_RE = re.compile(
 )
 
 
+# One iPad model, one key: its year, generation number and chip name all
+# identify it ("iPad Air 5" = "iPad Air M1" = "iPad Air 2022", "iPad 9" =
+# "iPad 2021", "iPad mini (A17 Pro)" = "iPad mini 2024" = "iPad mini 7").
+# Without this one model's samples were split over 2-4 price groups.
+# (line, screen) -> {token as written: canonical token}; screen None = any.
+_IPAD_ALIASES: dict[tuple[str, str | None], dict[str, str]] = {
+    ("", None): {
+        "2017": "5", "2018": "6", "2019": "7", "2020": "8", "2021": "9",
+        "2022": "10", "2025": "11",
+        "a12": "8", "a13": "9", "a14": "10", "a16": "11",
+    },
+    ("air", None): {
+        "2019": "3", "2020": "4", "a12": "3", "a14": "4",
+        "m1": "5", "2022": "5", "6": "m2", "2024": "m2", "7": "m3", "2025": "m3",
+    },
+    ("mini", None): {
+        "2019": "5", "2021": "6", "2024": "7", "a12": "5", "a15": "6", "a17": "7", "17": "7",
+    },
+    ("pro", "11"): {
+        "2018": "1", "2020": "2", "3": "m1", "2021": "m1", "4": "m2", "2022": "m2",
+        "2024": "m4", "5": "m4", "2025": "m5",
+    },
+    ("pro", "12.9"): {
+        "2015": "1", "2017": "2", "2018": "3", "2020": "4",
+        "5": "m1", "2021": "m1", "6": "m2", "2022": "m2",
+    },
+    ("pro", "13"): {"2024": "m4", "7": "m4", "2025": "m5", "8": "m5"},
+}
+
+
+def _canonical_ipad_token(line: str, screen: str | None, token: str) -> str:
+    for key in ((line, screen), (line, None)):
+        alias = _IPAD_ALIASES.get(key, {}).get(token)
+        if alias is not None:
+            return alias
+    return token
+
+
 def _normalize_ipad(text: str) -> str | None:
     """'ipad air m2 11 256gb', 'ipad pro 11 m4 512gb', 'ipad mini 6 64gb',
     'ipad 10 64gb'.  Generation or chip is required: an iPad 5 and an iPad
     10 differ by thousands of CZK."""
+    key = _normalize_ipad_raw(text)
+
+    if key is None:
+        return None
+
+    parts = key.split()
+    line = parts[1] if len(parts) > 1 and parts[1] in {"pro", "air", "mini"} else ""
+    index = 2 if line else 1
+    screen = None
+
+    if len(parts) > index and parts[index] in {"11", "12.9", "13"} and line in {"pro", "air"}:
+        screen = parts[index]
+        index += 1
+
+    if len(parts) > index and not _CAPACITY_TOKEN_RE.fullmatch(parts[index]):
+        parts[index] = _canonical_ipad_token(line, screen, parts[index])
+
+    # The Air with M1 (Air 5) exists only as 10.9": "11" is no second size.
+    if line == "air" and screen == "11" and parts[index:index + 1] == ["5"]:
+        del parts[index - 1]
+
+    return " ".join(parts)
+
+
+def _normalize_ipad_raw(text: str) -> str | None:
+    # The first iPad Pros are named by their size: 10.5" = 2017, 9.7" = 2016.
+    # "Ipad 10 pro" is that 10.5" Pro, not the 10th-generation iPad.
+    size_word = r"\s*(?:\"|''|palc\w*|inch\w*)?"
+    text = re.sub(rf"\bipad\s+10(?:[.,]5)?{size_word}\s+pro\b", "ipad pro 2017", text)
+    text = re.sub(rf"\bipad\s+9[.,]7{size_word}\s+pro\b", "ipad pro 2016", text)
+    text = re.sub(r"\bipad\s+pro\s+10[.,]5\b", "ipad pro 2017", text)
+    text = re.sub(r"\bipad\s+pro\s+9[.,]7\b", "ipad pro 2016", text)
     # "iPad 2 Mini" == "iPad mini 2".
     text = re.sub(r"\bipad\s+(\d)\s+(mini|air|pro)\b", r"ipad \2 \1", text)
     match = re.search(r"\bipad\s*(pro|air|mini)?\b", text)
@@ -745,6 +855,8 @@ def _normalize_ipad(text: str) -> str | None:
     chip = re.search(r"\bm([1-5])\b", rest)
     generation = _IPAD_GENERATION_RE.search(rest)
     bare_number = re.match(r"\s*(\d{1,2})\b(?!\s*(?:gb|tb|\"|palc|inch|\.\d))", rest)
+    # "iPad (A16)", "iPad mini (A17 Pro)", "A 17 Pro": the chip names the model.
+    a_chip = re.search(r"\ba\s?(1[2-7])\b", rest)
 
     screen = None
     if line in {"pro", "air"}:
@@ -763,6 +875,11 @@ def _normalize_ipad(text: str) -> str | None:
         parts.append(generation.group(1))
     elif bare_number and not (line == "pro" and bare_number.group(1) in {"11", "12", "13"}):
         parts.append(bare_number.group(1))
+    elif a_chip and f"a{a_chip.group(1)}" in _IPAD_ALIASES.get((line, None), {}):
+        parts.append(f"a{a_chip.group(1)}")
+    elif not line and re.match(r"\s*10[.,]9\b", rest):
+        # Plain "iPad 10.9" is the 10th generation (the Air is named).
+        parts.append("10")
     elif line == "pro" and screen:
         # "iPad Pro 12.9 (2021)" without chip/generation: year identifies it.
         year = re.search(r"\b(20(?:1[5-9]|2\d))\b", rest)
@@ -847,17 +964,149 @@ def _extract_macbook_screen(
     if match:
         return match.group(1)
 
+    # "16 inch", "16-inch", "16palcovy", "16 palcu", "16 palců".
     match = re.search(
         r"\b"
         r"(11|12|13(?:\.3)?|14(?:\.2)?|"
         r"15(?:\.3)?|16(?:\.2)?)"
-        r"\s*(?:inch|inches|palcu)\b",
+        r"\s*-?\s*(?:inch(?:es)?|palc\w*)\b",
         text,
     )
 
     if match:
         return match.group(1)
 
+    return None
+
+
+# A bare size number is only trusted where sellers really put it and only
+# when such a MacBook exists ("Macbook pro 2019 32 gb ram 512 SSD 16" is a
+# 16" machine, "... macOS 14" is not a 14" one).
+_BARE_SCREEN_AT_END_RE = re.compile(r"(?<![\d.\w])(1[1-6])(?:\.\d)?\s*$")
+_BARE_SCREEN_BEFORE_MACBOOK_RE = re.compile(
+    r"(?<![\d.\w])(1[1-6])(?:\.\d)?\s+(?:apple\s+)?macbook\b"
+)
+_NOT_A_SCREEN_BEFORE = re.compile(
+    r"(?:\b(?:macos|os|ios|ipados|osx|verze|version|sonoma|ventura|monterey|"
+    r"sequoia|tahoe|sur|catalina|mojave|cyklu|cykly|cyklus|baterie|kondice|"
+    r"ks|kusu|iphone|ipad|watch|airpods|galaxy|x|i[3579]|"
+    # descriptions: "Osobni predani Praha 13", "volejte po 16"
+    r"praha|prague|brno|plzen|ostrava|po|do|od|v|ve|na|cena|kc|czk|cca|"
+    r"let|rok|roky|roku|mesicu|mesice|hodin|hod)"
+    r"|\d)\s*$"
+)
+_CAPACITY_LABEL_WORDS = {
+    "ram", "pamet", "memory", "ssd", "disk", "uloziste", "hdd", "nvme",
+}
+
+
+def _label_owns_number(before: str) -> bool:
+    """"RAM 16" / "SSD 16": the bare number belongs to the label - unless
+    the label already has its own number ("32 gb ram 512 SSD 16")."""
+    tokens = before.split()
+    if not tokens or tokens[-1] not in _CAPACITY_LABEL_WORDS:
+        return False
+    # A year is not the label's number ("2019 ram 16").
+    return not (
+        len(tokens) >= 2
+        and re.fullmatch(r"\d{1,4}(?:gb|tb)?", tokens[-2])
+        and not re.fullmatch(r"(?:19|20)\d\d", tokens[-2])
+    )
+
+
+def _plausible_macbook_screen(
+    size: str,
+    variant: str,
+    apple_chip: str | None,
+    year: str | None,
+) -> bool:
+    inches = int(size.split(".")[0])
+    year_number = int(year) if year else None
+
+    if variant == "air":
+        if inches == 13:
+            return True
+        if inches == 15:
+            return apple_chip is not None and apple_chip.split()[0] != "m1"
+        if inches == 11:
+            return apple_chip is None and (year_number is None or year_number <= 2015)
+        return False
+
+    if variant == "neo":
+        return inches == 13
+
+    if variant != "pro":
+        return False
+
+    if apple_chip is None:
+        # Intel: 13" and 15" until 2019, the 16" from late 2019.
+        if inches == 13:
+            return True
+        if inches == 15:
+            return year_number is None or year_number <= 2019
+        if inches == 16:
+            return year_number is None or year_number in {2019, 2020}
+        return False
+
+    base, _, tier = apple_chip.partition(" ")
+    if inches == 13:
+        return base in {"m1", "m2"} and not tier
+    if inches == 14:
+        return bool(tier) or base not in {"m1", "m2"}
+    if inches == 16:
+        return bool(tier)
+    return False
+
+
+def _implied_macbook_screen(
+    variant: str,
+    apple_chip: str | None,
+    year: str | None,
+) -> str | None:
+    """The only size a MacBook line was made in, when the seller omits it.
+
+    Without it "MacBook Pro M1" and "MacBook Pro 13 M1" were two price
+    groups of one machine; once more titles were read with their size, the
+    sizeless group lost its samples and its price.
+    """
+    if variant == "neo":
+        return "13"
+
+    if variant == "air":
+        if apple_chip == "m1":
+            return "13"
+        # The 11" Air ended in 2016; Intel Airs after it are all 13".
+        if apple_chip is None and year is not None and int(year) >= 2017:
+            return "13"
+        return None
+
+    if variant != "pro":
+        return None
+
+    if apple_chip is None:
+        # The only Intel MacBook Pro of 2020 is the 13".
+        return "13" if year == "2020" else None
+
+    base, _, tier = apple_chip.partition(" ")
+    if tier:
+        return None  # Pro/Max chips: 14" or 16"
+    return "13" if base in {"m1", "m2"} else "14"
+
+
+def _bare_macbook_screen(
+    text: str,
+    variant: str,
+    apple_chip: str | None,
+    year: str | None,
+) -> str | None:
+    for pattern in (_BARE_SCREEN_AT_END_RE, _BARE_SCREEN_BEFORE_MACBOOK_RE):
+        for match in pattern.finditer(text):
+            before = text[: match.start()]
+            if _NOT_A_SCREEN_BEFORE.search(before) or _label_owns_number(before):
+                continue
+            size = match.group(1)
+            if _plausible_macbook_screen(size, variant, apple_chip, year):
+                return size
     return None
 
 
@@ -896,6 +1145,8 @@ def _extract_apple_chip(
 
 def _normalize_macbook(
     text: str,
+    *,
+    imply_screen: bool = True,
 ) -> str | None:
     if not re.search(r"\bmacbook\b", text):
         return None
@@ -904,6 +1155,20 @@ def _normalize_macbook(
         r"\bmacbook\s+(air|pro|neo)\b",
         text,
     )
+
+    if variant_match is None:
+        # The line after the chip/size: "MacBook M4 Air", "MacBook M2 Pro
+        # 32/1TB" (an M2 Pro/Max chip is only in a MacBook Pro), "MacBook 14
+        # M2 Pro", "Macbook Apple 16" Pro".
+        late = re.search(
+            r"\bmacbook\s+(?:apple\s+)?(?:(?:\d{2}(?:\.\d)?|m[1-5])\s+){1,2}(air|pro|max)\b",
+            text,
+        )
+        if late:
+            line = "air" if late.group(1) == "air" else "pro"
+            start = late.start() + len("macbook")
+            text = f"{text[:start]} {line}{text[start:]}"
+            variant_match = re.search(r"\bmacbook\s+(air|pro|neo)\b", text)
 
     if variant_match is None:
         # "MacBook" alone does not identify the model safely enough.
@@ -916,16 +1181,12 @@ def _normalize_macbook(
         variant,
     ]
 
-    screen = _extract_macbook_screen(text)
-
-    if screen:
-        parts.append(screen)
-
     apple_chip = _extract_apple_chip(text, allow_upgrade=variant == "pro")
 
     cpu = apple_chip or _extract_cpu(text)
 
     # Intel MacBooks frequently need year to distinguish generations.
+    year: str | None = None
     if apple_chip is None:
         year_match = re.search(
             r"\b(20(?:0[8-9]|1\d|2[0-6]))\b",
@@ -933,7 +1194,19 @@ def _normalize_macbook(
         )
 
         if year_match:
-            parts.append(year_match.group(1))
+            year = year_match.group(1)
+
+    screen = (
+        _extract_macbook_screen(text)
+        or _bare_macbook_screen(text, variant, apple_chip, year)
+        or (_implied_macbook_screen(variant, apple_chip, year) if imply_screen else None)
+    )
+
+    if screen:
+        parts.append(screen)
+
+    if year:
+        parts.append(year)
 
     if cpu:
         parts.append(cpu)
@@ -1337,11 +1610,15 @@ def _normalize_windows_laptop(
 
 def normalize_model(
     title: str,
+    *,
+    imply_screen: bool = True,
 ) -> str | None:
     """
     Convert a marketplace title into a deterministic model key.
 
     Unknown or insufficiently identifiable products return None.
+    ``imply_screen=False`` keeps a MacBook key to the sizes the text states
+    (for comparing a description with its title).
     """
     if not isinstance(title, str):
         raise TypeError("title must be a string")
@@ -1357,7 +1634,7 @@ def normalize_model(
         return iphone
 
 
-    macbook = _normalize_macbook(text)
+    macbook = _normalize_macbook(text, imply_screen=imply_screen)
 
     if macbook:
         return macbook
@@ -1513,6 +1790,125 @@ def model_group_key(model_key: str) -> str | None:
 
 
 _BARE_CPU_RE = re.compile(r"i[3579]|ryzen(?: ai)? [3579]|core ultra [579]")
+
+
+# A MODEL price pools every configuration of a model.  A clearly weaker one
+# (MSI GF63 9SC i5-9300H GTX 1650 among 12th-gen RTX 3050/4060 machines) must
+# not inherit it: the spread gate (market_builder.MODEL_LEVEL_MAX_SPREAD) is
+# evaluated before such a listing becomes a sample of the pool.
+# GPU score: tier first, then generation (gtx 1050 0, gtx 1650 0.5, rtx 2050 1,
+# rtx 3050 1.5, rtx 4050 2.5, rtx 3060 3.5, rtx 4060 4.5, rtx 4070 6.5 ...).
+_GPU_GEN_STEP = {"10": 0.0, "16": 0.5, "20": 1.0, "30": 1.5, "40": 2.5, "50": 3.0}
+_GPU_TIER_STEP = {"50": 0.0, "60": 2.0, "70": 4.0, "80": 6.0, "90": 8.0}
+_GPU_SCORE_RE = re.compile(r"\b(?:rtx|gtx) (\d\d)(\d\d)( ti| super)?\b")
+_RYZEN_GEN = {"2": 8, "3": 9, "4": 10, "5": 11, "6": 12, "7": 13, "8": 14}
+
+
+def gpu_score(model_key: str) -> float | None:
+    match = _GPU_SCORE_RE.search(model_key)
+    if match is None or match.group(1) not in _GPU_GEN_STEP or match.group(2) not in _GPU_TIER_STEP:
+        return None
+    return (
+        _GPU_TIER_STEP[match.group(2)]
+        + _GPU_GEN_STEP[match.group(1)]
+        + (0.5 if match.group(3) else 0.0)
+    )
+
+
+def cpu_generation(model_key: str) -> int | None:
+    """Intel-equivalent generation: i5-9300h 9, i5-1145g7 11, i5-12450h 12,
+    ryzen 5 5600h 11, core ultra 5 14.  None for a bare "i5"."""
+    intel = re.search(r"\bi[3579]-(\d{4,5})", model_key)
+    if intel:
+        digits = intel.group(1)
+        return int(digits[:2]) if len(digits) == 5 or digits[0] == "1" else int(digits[0])
+    if re.search(r"\bryzen ai\b|\bcore ultra [579] 2\d\d", model_key):
+        return 15
+    if re.search(r"\bcore ultra [579]\b", model_key):
+        return 14
+    ryzen = re.search(r"\bryzen [3579] (\d)\d{3}", model_key)
+    return _RYZEN_GEN.get(ryzen.group(1)) if ryzen else None
+
+
+def _mac_ram_storage(model_key: str) -> tuple[int | None, int | None]:
+    sizes = [
+        int(t[:-2]) * (1024 if t.endswith("tb") else 1)
+        for t in model_key.split()
+        if _CAPACITY_TOKEN_RE.fullmatch(t)
+    ]
+    ram = next((s for s in sizes if s <= 96), None)
+    storage = next((s for s in sizes if s >= 128), None)
+    return ram, storage
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+_POOL_MIN_STATED = 3
+
+
+def weaker_than_pool(model_key: str, pool: Sequence[tuple[str | None, str]]) -> bool:
+    """Is this laptop clearly weaker than the configurations a MODEL price
+    was pooled from?  ``pool``: (seller, model_key) of its samples.
+
+    Per seller (a dealer with 20 adverts is one voice), against at least
+    _POOL_MIN_STATED sellers that state the spec: a lower GPU score than
+    their median, a CPU two or more generations older than their median, no
+    GPU named in a line where most sellers name one (the GPU sets the price
+    there), or a MacBook with a smaller SSD than their median.
+    """
+    pool = list(pool)
+    # The listing itself is usually one of the samples.
+    for index, (_, key) in enumerate(pool):
+        if key == model_key:
+            del pool[index]
+            break
+
+    by_seller: dict[str, list[str]] = {}
+    for index, (seller, key) in enumerate(pool):
+        by_seller.setdefault(seller or f"#{index}", []).append(key)
+
+    def per_seller(extract) -> list[float]:
+        values = []
+        for keys in by_seller.values():
+            known = [value for value in map(extract, keys) if value is not None]
+            if known:
+                values.append(_median(known))
+        return values
+
+    def below(own: float | None, others: list[float], margin: float = 0.0) -> bool:
+        return (
+            own is not None
+            and len(others) >= _POOL_MIN_STATED
+            and own < _median(others) - margin
+        )
+
+    if model_key.startswith("macbook"):
+        storage = lambda key: _mac_ram_storage(key)[1]  # noqa: E731
+        storages = per_seller(storage)
+        # Sellers name the SSD mostly when it is big: 3 of 12 "macbook pro
+        # 16 2019" sellers stated 1 TB, the other 9 nothing.  Only a pool
+        # where most sellers state it says what a smaller one is worth.
+        if 2 * len(storages) <= len(by_seller):
+            return False
+        return below(storage(model_key), storages)
+
+    gpus = per_seller(gpu_score)
+    own_gpu = gpu_score(model_key)
+    if below(own_gpu, gpus):
+        return True
+    if (
+        own_gpu is None
+        and not _GPU_IN_KEY_RE.search(model_key)
+        and len(gpus) >= _POOL_MIN_STATED
+        and 2 * len(gpus) > len(by_seller)
+    ):
+        return True
+
+    return below(cpu_generation(model_key), per_seller(cpu_generation), margin=1.5)
 
 
 def legacy_price_group_key(model_key: str) -> str | None:

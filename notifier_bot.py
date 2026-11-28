@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import hashlib
 import html
 import json
@@ -9,6 +10,7 @@ import random
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -28,6 +30,7 @@ from arbitrage_engine import (
     AUKRO_FEE_FIXED,
     AUKRO_FEE_RATE,
     CLASSIFIED_PLATFORMS,
+    MAX_HAGGLE_SHARE,
     _get_platform_fee,
     _get_shipping_price,
     aukro_buyer_fee,
@@ -57,6 +60,8 @@ NOT_REPEATABLE_COMMANDS = frozenset({"/sold"})
 DEAL_NOTIFICATION_KIND = "deal"
 CANDIDATE_NOTIFICATION_KIND = "candidate"
 NEAR_MISS_NOTIFICATION_KIND = "near_miss"
+# A copy of an advert announced as either of these is not announced again.
+ANNOUNCED_LISTING_KINDS = (DEAL_NOTIFICATION_KIND, NEAR_MISS_NOTIFICATION_KIND)
 REVIEW_NOTIFICATION_KIND = "manual_review"
 AUCTION_NOTIFICATION_KIND = "auction_reminder"
 
@@ -237,6 +242,9 @@ RISK_LABELS: dict[str, str] = {
     "battery_below_80": "батарея ниже 80 %",
     "service_battery": "батарея «сервис»",
     "no_charger": "без зарядки",
+    "component_issue": "неисправна часть устройства",
+    "damaged": "продавец пишет, что устройство повреждено",
+    "needs_repair": "продавец пишет, что ремонт невыгоден",
     "no_warranty": "без гарантии",
     "untested": "не проверено продавцом",
     "cracked": "трещина",
@@ -565,6 +573,12 @@ def _set_status(item: dict[str, Any], status: str) -> None:
     database.set_item_status_if_unchanged(db_id, status, int(revision))
 
 
+def _rings(profit: float | int | None) -> bool:
+    """Does a flip with this expected profit deserve a sound?"""
+    threshold = int(getattr(config, "LOUD_ALERT_MIN_PROFIT", 4_000))
+    return profit is not None and profit >= threshold
+
+
 def _send_reserved(
     bot: telebot.TeleBot,
     text: str,
@@ -574,6 +588,7 @@ def _send_reserved(
     dedupe_key: str,
     model_group: str | None = None,
     price: int | None = None,
+    silent: bool = True,
 ) -> types.Message | None:
     """Record the notification, THEN send it.
 
@@ -588,7 +603,7 @@ def _send_reserved(
         return None
 
     try:
-        message = _send_html(bot, text, item=item)
+        message = _send_html(bot, text, item=item, silent=silent)
     except Exception as exc:
         if _failed_before_delivery(exc):
             database.delete_notification(db_id, kind, dedupe_key)
@@ -616,13 +631,18 @@ def _send_html(
     item: dict[str, Any] | None = None,
     model_key: str | None = None,
     markup: types.InlineKeyboardMarkup | None = None,
+    silent: bool = True,
 ) -> types.Message:
+    """Send a message; ``silent`` ones arrive without a sound (Telegram's
+    "send without sound").  Only flips worth LOUD_ALERT_MIN_PROFIT ring."""
     global _last_send_at, _telegram_backoff, _telegram_pause_until
 
     kwargs: dict[str, Any] = {
         "parse_mode": "HTML",
         **_no_preview_kwargs(),
     }
+    if silent:
+        kwargs["disable_notification"] = True
 
     if markup is None:
         markup = _listing_markup(item, model_key)
@@ -1716,6 +1736,20 @@ def _condition_text(item: dict[str, Any]) -> str:
     return text
 
 
+# SUSPICIOUS_PRICE_RATIO=0 sends very cheap offers too (a real one happened):
+# say what such a price usually means instead of hiding the offer.
+CHEAP_WARNING_SHARE = 0.5
+
+
+def _cheap_warning_text(total_cost: int, market_price: int) -> str:
+    if market_price <= 0 or total_cost >= CHEAP_WARNING_SHARE * market_price:
+        return ""
+    return (
+        f"⚠️ <b>Закупка {round(100 * total_cost / market_price)} % от оценки рынка</b>: "
+        "так дёшево обычно бывает мошенничество, деталь/аксессуар или скрытый дефект.\n\n"
+    )
+
+
 def _sold_price_text(market_price: int, total_cost: int) -> str:
     """Profit if the device sells SOLD_PRICE_DISCOUNT below the market
     estimate (asking prices are higher than real sale prices).
@@ -1804,6 +1838,7 @@ def _build_deal_message(
         "🚨 <b>ПОТЕНЦИАЛЬНЫЙ ФЛИП</b>\n\n"
         f"<b>{_escape(item.get('title'))}</b>\n\n"
         + _scam_warning_text(item)
+        + _cheap_warning_text(total_cost, market_price)
         + ""
         f"Площадка: {_escape(platform)}"
         + (
@@ -1921,6 +1956,88 @@ def _same_seller_model_announced(item: dict[str, Any], kind: str) -> bool:
             return True
 
     return False
+
+
+# The same advert posted on Bazos AND Sbazar is announced once (in the
+# history 5 deals and 9 "almost a deal" messages were such copies: "iPhone 14
+# 256GB White, 1 rok záruka", "LENOVO T14 Gen3 ..."): same model group, same
+# price, similar title AND similar description, within this time.  The description decides: across sites ~1 000 pairs of
+# DIFFERENT adverts share a generic title ("Airpods Pro 2", "IPhone 15 128GB")
+# and a round price, and their descriptions match < 50 % (two different
+# sellers in the history: 18 % and 41 %); real cross-posts match 65-100 %.
+# Without a description to compare, nothing is skipped (a second message is
+# cheaper than a missed deal).
+CROSS_POST_REPEAT_HOURS = 72
+CROSS_POST_TITLE_SIMILARITY = 0.6
+CROSS_POST_DESCRIPTION_SIMILARITY = 0.6
+CROSS_POST_MIN_DESCRIPTION_CHARS = 30
+CROSS_POST_COMPARED_CHARS = 1000
+
+
+def _title_words(title: Any) -> str:
+    folded = unicodedata.normalize("NFKD", str(title or "").casefold())
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return " ".join(re.findall(r"[a-z0-9]+", folded))
+
+
+def _cross_posted_announced(item: dict[str, Any], kinds: tuple[str, ...]) -> bool:
+    """A copy of this advert on another platform was announced as one of
+    ``kinds`` (see CROSS_POST_* above)."""
+    group = _model_group(item.get("normalized_model"))
+
+    if not group or item.get("buy_now_price") is None:
+        return False
+
+    since = (
+        datetime.now(timezone.utc) - timedelta(hours=CROSS_POST_REPEAT_HOURS)
+    ).isoformat()
+
+    try:
+        rows = database.get_recent_other_platform_notifications(item, kinds, since)
+    except Exception:
+        logger.debug("Cross-post check failed for db_id=%r", item.get("id"), exc_info=True)
+        return False
+
+    title = _title_words(item.get("title"))
+    description = _title_words(item.get("description"))[:CROSS_POST_COMPARED_CHARS]
+
+    if len(description) < CROSS_POST_MIN_DESCRIPTION_CHARS:
+        return False
+
+    for row in rows:
+        other_group = row.get("model_group") or _model_group(row.get("normalized_model"))
+        if other_group != group:
+            continue
+        if difflib.SequenceMatcher(
+            None, title, _title_words(row.get("title"))
+        ).ratio() < CROSS_POST_TITLE_SIMILARITY:
+            continue
+        other_description = _title_words(row.get("description"))[:CROSS_POST_COMPARED_CHARS]
+        if len(other_description) < CROSS_POST_MIN_DESCRIPTION_CHARS:
+            continue
+        # autojunk=False: the default heuristic distorts ratios of texts
+        # longer than 200 characters.
+        if difflib.SequenceMatcher(
+            None, description, other_description, autojunk=False
+        ).ratio() >= CROSS_POST_DESCRIPTION_SIMILARITY:
+            return True
+
+    return False
+
+
+def _near_miss_drop_too_small(db_id: int, price: int) -> bool:
+    """The "almost a deal" message already suggested haggling up to
+    MAX_HAGGLE_SHARE; a smaller price drop of the same listing is no news
+    (572 of 631 recorded price drops were under 10 % and each re-alerted)."""
+    previous: list[int] = []
+
+    for key in database.get_notification_dedupe_keys(db_id, NEAR_MISS_NOTIFICATION_KIND):
+        try:
+            previous.append(int(key.split(":")[1]))
+        except (IndexError, ValueError):
+            continue
+
+    return bool(previous) and price > min(previous) * (1 - MAX_HAGGLE_SHARE)
 
 
 # A listing not seen by a scraper for this long is probably sold: it is not
@@ -2083,12 +2200,23 @@ def _process_ready_deal(
         )
         return
 
-    if _same_seller_model_announced(item, DEAL_NOTIFICATION_KIND) or (
-        database.was_notification_sent(
+    if (
+        _same_seller_model_announced(item, DEAL_NOTIFICATION_KIND)
+        or _cross_posted_announced(item, ANNOUNCED_LISTING_KINDS)
+        or database.was_notification_sent(
             db_id, CANDIDATE_NOTIFICATION_KIND, f"candidate:{item['buy_now_price']}"
         )
+        # Announced as "almost a deal" at this very price (a market price
+        # update made it a deal): the user already has the link.
+        or database.was_notification_sent(
+            db_id, NEAR_MISS_NOTIFICATION_KIND, f"near_miss:{item['buy_now_price']}"
+        )
     ):
-        logger.info("Deal db_id=%d skipped: already announced (same seller / candidate)", db_id)
+        logger.info(
+            "Deal db_id=%d skipped: already announced "
+            "(same seller / other site / candidate / almost a deal)",
+            db_id,
+        )
         _set_status(item, "deal_notified")
         return
 
@@ -2116,6 +2244,10 @@ def _process_ready_deal(
         previous_price=min(_announced_deal_prices(db_id), default=None),
     )
 
+    loud = _rings(analysis.expected_profit)
+    if loud:
+        text = f"🔥 {text}"
+
     # Recorded before the send (see _send_reserved): a lost answer or a
     # locked database never sends the deal twice.
     sent_message = _send_reserved(
@@ -2126,6 +2258,7 @@ def _process_ready_deal(
         dedupe_key=dedupe_key,
         model_group=_model_group(model_key),
         price=int(item["buy_now_price"]),
+        silent=not loud,
     )
 
     _finish_status(item, "deal_notified")
@@ -2253,9 +2386,12 @@ def _process_near_miss(
 
     dedupe_key = f"near_miss:{item['buy_now_price']}"
 
-    if database.was_notification_sent(
-        db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key
-    ) or _same_seller_model_announced(item, NEAR_MISS_NOTIFICATION_KIND):
+    if (
+        database.was_notification_sent(db_id, NEAR_MISS_NOTIFICATION_KIND, dedupe_key)
+        or _same_seller_model_announced(item, NEAR_MISS_NOTIFICATION_KIND)
+        or _cross_posted_announced(item, ANNOUNCED_LISTING_KINDS)
+        or _near_miss_drop_too_small(db_id, int(item["buy_now_price"]))
+    ):
         _set_status(item, "near_miss_notified")
         return
 
@@ -3016,6 +3152,7 @@ def _process_auction_outbox_row(
         item=item,
         kind=kind,
         dedupe_key=dedupe_key,
+        silent=not _rings((reference.market_price or 0) - current_total),
     )
 
     database.mark_notification_outbox_sent(

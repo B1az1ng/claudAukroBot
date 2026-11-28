@@ -1445,9 +1445,26 @@ def _find_reference_row(key: str) -> sqlite3.Row | None:
     for candidate in keys:
         row = rows.get(candidate)
         if row is not None and candidate not in legacy_keys:
+            if candidate == model and _model_price_too_strong(key, model):
+                continue
             return row
 
     return None
+
+
+def _model_price_too_strong(key: str, model: str) -> bool:
+    """An automatic MODEL price pools every configuration of the model; a
+    clearly weaker one gets no price (normalizer.weaker_than_pool)."""
+    from normalizer import weaker_than_pool
+
+    samples = get_market_samples(
+        model,
+        days=int(getattr(config, "MARKET_SAMPLE_DAYS", 30)),
+        model_level=True,
+    )
+    return weaker_than_pool(
+        key, [(sample.get("seller"), sample.get("model_key") or "") for sample in samples]
+    )
 
 
 def get_reference_info(
@@ -2363,6 +2380,44 @@ def get_recent_seller_notifications(
               AND s.{column} = ?
             """,
             (*kinds, since, int(item["id"]), item.get("platform"), value),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def get_recent_other_platform_notifications(
+    item: dict[str, Any],
+    kinds: tuple[str, ...],
+    since: str,
+) -> list[dict[str, Any]]:
+    """Notifications of ``kinds`` since ``since`` about listings on OTHER
+    platforms at the same buy-now price.
+
+    The same advert is often posted on Bazos and Sbazar at once; the two
+    copies have different seller accounts, so the same-seller check above
+    cannot see it."""
+    price = item.get("buy_now_price")
+
+    if price is None or not item.get("platform"):
+        return []
+
+    marks = ", ".join("?" for _ in kinds)
+
+    with _connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT n.kind, n.model_group, n.price,
+                   s.platform, s.title, s.description, s.normalized_model,
+                   s.buy_now_price
+            FROM notifications n
+            JOIN scraped_items s ON s.id = n.item_db_id
+            WHERE n.kind IN ({marks})
+              AND n.sent_at >= ?
+              AND s.id != ?
+              AND s.platform != ?
+              AND COALESCE(n.price, s.buy_now_price) = ?
+            """,
+            (*kinds, since, int(item["id"]), item.get("platform"), int(price)),
         ).fetchall()
 
     return [dict(row) for row in rows]

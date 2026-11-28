@@ -314,7 +314,12 @@ _one_price_per_seller = one_price_per_seller
 # asking prices, and no price at all when the spread shows the "model" is
 # really several generations ("asus zenbook 14" 2018 ... 2024).
 MODEL_LEVEL_PERCENTILE_DROP = 10
-MODEL_LEVEL_MAX_SPREAD = 1.6
+# Windows laptops: at 1.6 one model price covered a 4 GB Celeron IdeaPad 1
+# and a Ryzen 5 16/512 alike; such prices were 1.22x the real sales and gave
+# 11 false alerts in two weeks (Latitude 5520, T14 Gen3, Precision 7550, ...).
+# MacBook models (chip + size) were only 1.05x the sales: they keep 1.6.
+MODEL_LEVEL_MAX_SPREAD = 1.4
+MACBOOK_MODEL_LEVEL_MAX_SPREAD = 1.6
 
 
 def estimate_price(
@@ -347,7 +352,12 @@ def estimate_price(
         # the newer, pricier ones are exactly what outlier removal would drop.
         raw = asks + sold
         p25, p75 = _percentile(raw, 25), _percentile(raw, 75)
-        if p25 <= 0 or p75 > MODEL_LEVEL_MAX_SPREAD * p25:
+        max_spread = (
+            MACBOOK_MODEL_LEVEL_MAX_SPREAD
+            if str(group_key or "").startswith("macbook")
+            else MODEL_LEVEL_MAX_SPREAD
+        )
+        if p25 <= 0 or p75 > max_spread * p25:
             return None
         percentile = max(20, percentile - MODEL_LEVEL_PERCENTILE_DROP)
 
@@ -714,7 +724,12 @@ def resolve_finished_auctions(client: Any, limit: int = 5) -> int:
             database.mark_pending_auction(item_id, resolved=False)
             continue
 
-        if isinstance(bidders, int) and bidders > 0 and price:
+        if (
+            isinstance(bidders, int)
+            and bidders > 0
+            and price
+            and int(price) >= MIN_OBSERVATION_PRICE
+        ):
             model_key = str(pending["model_key"])
             database.record_market_observation(
                 platform="aukro",
@@ -856,9 +871,6 @@ def refresh_model_keys() -> tuple[int, int]:
     for row in database.get_observations_for_rekey():
         title, _ = split_sold_marker(str(row["title"]))
         price = int(row["price"])
-
-        if row["kind"] == "sold":
-            price = max(price, MIN_OBSERVATION_PRICE)
 
         found = observation_from_listing(
             title=title,

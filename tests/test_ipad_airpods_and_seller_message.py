@@ -21,7 +21,7 @@ from normalizer import normalize_model, price_group_key
         ("iPad Pro 11 M4 256GB", "ipad pro 11 m4 256gb"),
         ('iPad Pro 12,9" M2 512 GB Cellular', "ipad pro 12.9 m2 512gb"),
         ('iPad Air M2 11" 128GB', "ipad air 11 m2 128gb"),
-        ("iPad Pro 11 (2021) 128GB", "ipad pro 11 2021 128gb"),
+        ("iPad Pro 11 (2021) 128GB", "ipad pro 11 m1 128gb"),
         ("AirPods Pro 2", "airpods pro 2"),
         ("Apple AirPods Pro (2. generace) USB-C", "airpods pro 2"),
         ("AirPods 3", "airpods 3"),
@@ -117,5 +117,5 @@ def test_deal_message_contains_copyable_seller_text() -> None:
 
 
 def test_laptop_with_airpods_gift_stays_a_laptop() -> None:
-    assert normalize_model("MacBook Pro M1 16GB 512GB + AirPods zdarma") == "macbook pro m1 16gb 512gb"
+    assert normalize_model("MacBook Pro M1 16GB 512GB + AirPods zdarma") == "macbook pro 13 m1 16gb 512gb"
     assert normalize_model("Lenovo Legion 5 RTX 3060 + AirPods Pro 2") == "lenovo legion 5 rtx 3060"

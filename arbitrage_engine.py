@@ -32,7 +32,7 @@ from listing_classifier import (
     classify_listing,
     looks_like_new_item,
 )
-from normalizer import GAMING_SERIES_RE, normalize_model, price_group_key
+from normalizer import GAMING_SERIES_RE, _laptop_head, normalize_model, price_group_key
 
 
 logger = logging.getLogger(__name__)
@@ -333,6 +333,20 @@ _PREPAYMENT_RE = re.compile(
 )
 
 
+# Insolvency sales and "to the highest bidder" adverts: the price is a
+# minimum bid with a deadline, not a price you can buy at.
+_TENDER_RE = re.compile(
+    r"\binsolvencn\w*\s+sprav\w*|\bnejvyssi\s+nabidc\w*|"
+    r"\bminimalni\s+pozadovan\w*\s+cen\w*"
+)
+
+
+def _is_tender(item: dict[str, Any]) -> bool:
+    return bool(_TENDER_RE.search(_fold_text(
+        f"{item.get('title') or ''} {item.get('description') or ''}"
+    )))
+
+
 def _scam_without_prepayment(item: dict[str, Any]) -> bool:
     """The classifier's scam test on the text with prepayment removed."""
     title = str(item.get("title") or "")
@@ -612,9 +626,12 @@ def _description_mentions_other_laptop(
     if title_gpus and _gpus(description) - title_gpus:
         return True
 
-    description_key = normalize_model(description[:1800])
+    description_key = normalize_model(description[:1800], imply_screen=False)
     if description_key is None:
         return False
+
+    if title_key.startswith("macbook ") and description_key.startswith("macbook "):
+        return _macbooks_conflict(title_key, description_key)
 
     title_parts = title_key.split()
     description_parts = description_key.split()
@@ -624,6 +641,80 @@ def _description_mentions_other_laptop(
         title_parts[:2] == description_parts[:2]
         and title_parts[:size] != description_parts[:size]
     )
+
+
+def _macbook_identity(key: str) -> dict[str, str]:
+    """Screen / year / chip of a MacBook key, wherever they stand in it."""
+    tokens = key.split()
+    identity: dict[str, str] = {"variant": tokens[1] if len(tokens) > 1 else ""}
+    for index, token in enumerate(tokens[2:], start=2):
+        if re.fullmatch(r"1\d(?:\.\d)?", token):
+            identity.setdefault("screen", token.split(".")[0])
+        elif re.fullmatch(r"20\d\d", token):
+            identity.setdefault("year", token)
+        elif re.fullmatch(r"i[3579](?:-\S+)?", token):
+            identity.setdefault("cpu", token[:2])
+        elif re.fullmatch(r"m[1-5]", token):
+            identity.setdefault("chip", token)
+            following = tokens[index + 1] if index + 1 < len(tokens) else ""
+            if following in {"pro", "max", "ultra"}:
+                identity.setdefault("tier", following)
+    return identity
+
+
+def _macbooks_conflict(title_key: str, description_key: str) -> bool:
+    """A different MacBook only when a property both keys state differs.
+
+    Position-based comparison broke once sizes were read: "macbook pro 16
+    m1 pro" (title) vs "macbook pro m1" (a description that names the
+    chip without its tier) is the same machine, and "macbook pro 2012"
+    vs "macbook pro 13 2012" too.
+    """
+    title = _macbook_identity(title_key)
+    description = _macbook_identity(description_key)
+    return any(
+        kind in title and kind in description and title[kind] != description[kind]
+        for kind in ("variant", "screen", "year", "chip", "tier", "cpu")
+    )
+
+
+def _macbook_key_exists(key: str) -> bool:
+    """False for a size/chip/year combination Apple never sold."""
+    if not key.startswith("macbook "):
+        return True
+    identity = _macbook_identity(key)
+    screen = identity.get("screen")
+    if screen is None:
+        return True
+    chip = identity.get("chip")
+    if chip and identity.get("tier"):
+        chip = f"{chip} {identity['tier']}"
+    from normalizer import _plausible_macbook_screen
+
+    return _plausible_macbook_screen(
+        screen, identity.get("variant", ""), chip, identity.get("year")
+    )
+
+
+def _with_title_screen(title_key: str, combined_key: str) -> str:
+    """Keep a screen size that only the title states.
+
+    A size at the very end of a title ("... 512 SSD 16") is read only when
+    it really ends the text, so it is lost once the description follows.
+    """
+    if not (title_key.startswith("macbook ") and combined_key.startswith("macbook ")):
+        return combined_key
+    title_screen = _macbook_identity(title_key).get("screen")
+    if title_screen is None or "screen" in _macbook_identity(combined_key):
+        return combined_key
+    title_parts = title_key.split()
+    screen_token = next(
+        token for token in title_parts[2:] if re.fullmatch(r"1\d(?:\.\d)?", token)
+    )
+    combined_parts = combined_key.split()
+    if combined_parts[:2] != title_parts[:2]:
+        return combined_key
+    return " ".join([*combined_parts[:2], screen_token, *combined_parts[2:]])
 
 
 _FAMILY_TITLE_RE = {
@@ -650,6 +741,11 @@ def _title_names_family(title: str, key: str) -> bool:
     )
 
 
+_VARIANT_WORDS = frozenset(
+    {"pro", "max", "plus", "ultra", "slim", "gaming", "air", "mini", "yoga", "flip", "x360", "duo"}
+)
+
+
 def _normalize_item_model(item: dict[str, Any]) -> str | None:
     """Prefer a richer model key when the detail description adds specs."""
     title = str(item.get("title") or "").strip()
@@ -668,6 +764,13 @@ def _normalize_item_model(item: dict[str, Any]) -> str | None:
 
     if combined_key is None:
         return title_key
+
+    if title_key is not None:
+        combined_key = _with_title_screen(title_key, combined_key)
+        if not _macbook_key_exists(combined_key):
+            # "16 Apple MacBook Pro 6 jádro" + "... další MacBook M1" in the
+            # text is no 16" M1: such a Mac was never made.
+            return title_key
 
     if title_key is None:
         # The description may add specs, not the product: "JBL Flip 4 1:1"
@@ -720,6 +823,14 @@ def _normalize_item_model(item: dict[str, Any]) -> str | None:
         not set(title_parts) <= set(combined_parts)
         or _description_mentions_other_laptop(title_key, description)
     ):
+        return title_key
+
+    # The description may add specs, never a VARIANT of the product line:
+    # "Lenovo Legion 5" + "Legion 5 Pro 17ACH6H" in the text (a 17ACH6H is
+    # no Pro) was priced as a Legion 5 Pro.
+    if not title_key.startswith(("iphone ", "macbook ")) and (
+        set(_laptop_head(combined_parts)) - set(_laptop_head(title_parts))
+    ) & _VARIANT_WORDS:
         return title_key
 
     if len(combined_parts) > len(title_parts):
@@ -1320,7 +1431,7 @@ def laptop_candidate(
     (MARKET_MIN_SAMPLES sellers), but is cheap next to what 2+ OTHER sellers
     ask for the same model: at most CANDIDATE_MAX_RATIO of their median
     and the laptop minimum profit below it.  For the user to check."""
-    from normalizer import model_group_key
+    from normalizer import model_group_key, weaker_than_pool
     from price_samples import one_price_per_seller, title_fingerprint
 
     ratio = float(getattr(config, "CANDIDATE_MAX_RATIO", 0.0) or 0.0)
@@ -1360,6 +1471,12 @@ def laptop_candidate(
             and (own_seller is None or sample.get("seller") != own_seller)
             and not own_copy(sample)
         ]
+        # Other configurations of the model: none of their prices fits a
+        # clearly weaker one (see normalizer.weaker_than_pool).
+        if model_level and weaker_than_pool(
+            model_key, [(sample.get("seller"), sample.get("model_key") or "") for sample in others]
+        ):
+            return []
         # One seller once, whether asking or sold (an ask and a sale of one
         # seller are not two sellers).
         return one_price_per_seller(
@@ -1751,9 +1868,31 @@ def _unknown_model_should_request_price(
 SEALED_MAX_MARKET_SHARE = 0.8
 _SEALED_TEXT_RE = re.compile(
     r"\b(?:nerozbal\w*|nevybal\w*|zapecet\w*|neotevren\w*|"
-    r"neporusen\w*\s+(?:\w+\s+)?pecet\w*|nikdy\s+neaktivovan\w*|"
-    r"(?:zcela|uplne|uplne)\s+nov\w*)"
+    r"neporusen\w*\s+(?:\w+\s+)?pecet\w*|nikdy\s+neaktivovan\w*)"
 )
+# "úplně nový" / "zcela nový" means a sealed device only when it is not about
+# a PART: "displej je vyměněný, úplně nový", "úplně novou zadní část",
+# "zcela nový obal" (two real "almost a deal" offers were blocked by it).
+_BRAND_NEW_RE = re.compile(r"\b(?:zcela|uplne)\s+nov\w*")
+_NEW_PART = (
+    r"\b(?:obal\w*|kryt\w*|pouzdr\w*|sklo|skla|sklick\w*|folie|bateri\w*|baterk\w*|"
+    r"displej\w*|display|zadni|cast\w*|kabel\w*|nabijeck\w*|adapter\w*|reproduktor\w*|"
+    r"klavesnic\w*|ssd|disk\w*|pant\w*|sasi)\b"
+)
+_NEW_PART_AFTER_RE = re.compile(r"\s+(?:\w+\s+)?" + _NEW_PART)
+_NEW_PART_BEFORE_RE = re.compile(_NEW_PART + r"(?:\s+\S+){0,3}\s*$")
+
+
+def _sealed_text(text: str) -> bool:
+    """``text`` folded by _fold_text."""
+    if _SEALED_TEXT_RE.search(text):
+        return True
+
+    return any(
+        not _NEW_PART_AFTER_RE.match(text, match.end())
+        and not _NEW_PART_BEFORE_RE.search(text[max(0, match.start() - 45):match.start()])
+        for match in _BRAND_NEW_RE.finditer(text)
+    )
 
 
 def _sealed_far_below_market(
@@ -1762,8 +1901,8 @@ def _sealed_far_below_market(
     reference: ReferencePrice,
 ) -> bool:
     title = str(item.get("title") or "")
-    new = looks_like_new_item(title, item.get("condition")) or bool(
-        _SEALED_TEXT_RE.search(_fold_text(str(item.get("description") or "")[:600]))
+    new = looks_like_new_item(title, item.get("condition")) or _sealed_text(
+        _fold_text(str(item.get("description") or "")[:600])
     )
     return new and analysis.total_cost < SEALED_MAX_MARKET_SHARE * reference.market_price
 
@@ -1839,6 +1978,10 @@ def process_item(
     # ------------------------------------------------------------------
     # 3. Model normalization
     # ------------------------------------------------------------------
+
+    if _is_tender(item):
+        # No buy-now price: never a deal, "almost a deal" or candidate.
+        item = {**item, "buy_now_price": None}
 
     model_key = _normalize_item_model(item)
 

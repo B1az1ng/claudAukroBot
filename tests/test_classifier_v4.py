@@ -729,7 +729,9 @@ def test_battery_to_replace_is_not_a_replaced_battery() -> None:
         ("AirPods Pro 2", "Sluchátka nejsou blokovaná Apple ID, odhlásím z Find My."),
         ("DELL Latitude 5580", "Malý otlak na displeji, malá světlá skvrnka při okraji."),
         ("DELL Latitude 7400", "Jemný white spot na LCD, kosmetický stav."),
-        ("Mix kryty pro AirPods", "Třpytivý bílý průhledný kryt."),
+        # "průhledný" is no display stripe ("pruh"); the real "Mix kryty pro
+        # AirPods" advert sold covers only, so a device title keeps the guard.
+        ("AirPods Pro 2 + kryt", "Třpytivý bílý průhledný kryt."),
         ("Lenovo ThinkPad T420 i5", "Funkční krom čtečky otisků prstů ta nefunguje."),
         ("Lenovo 2x funkční notebook", "Lenovo má zapomenuté heslo, Acer v pořádku."),
     ],

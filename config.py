@@ -949,6 +949,12 @@ NEAR_MISS_ALERTS = SETTINGS.near_miss_alerts
 SOLD_PRICE_DISCOUNT = SETTINGS.sold_price_discount
 NEAR_MISS_MIN_REAL_PROFIT = SETTINGS.near_miss_min_real_profit
 DECISION_PRICE_FACTOR = SETTINGS.decision_price_factor
+# Telegram messages ring only for deals (and auction reminders) worth at
+# least this much expected profit in CZK; every other message, near-misses
+# and candidates included, arrives without a sound.
+LOUD_ALERT_MIN_PROFIT = parse_int(
+    os.getenv("LOUD_ALERT_MIN_PROFIT"), 4_000, name="LOUD_ALERT_MIN_PROFIT"
+)
 
 
 def require_telegram_config() -> None:

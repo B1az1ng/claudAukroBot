@@ -23,9 +23,9 @@ from price_samples import one_price_per_seller
     ("title", "expected"),
     [
         ("iPAD mini6 2021 64gb", "ipad mini 6 64gb"),
-        ("Apple Ipad pro 11 3.gen 256GB", "ipad pro 11 3 256gb"),
+        ("Apple Ipad pro 11 3.gen 256GB", "ipad pro 11 m1 256gb"),
         ("iPad Pro 12.9 3rd gen 256GB", "ipad pro 12.9 3 256gb"),
-        ("iPad Pro 11 4. gen 128GB", "ipad pro 11 4 128gb"),
+        ("iPad Pro 11 4. gen 128GB", "ipad pro 11 m2 128gb"),
         ("iPad Pro 12,9 4. gen 128GB", "ipad pro 12.9 4 128gb"),
         ("AirPods 2 Pro", "airpods pro 2"),
         ("AirPods 3 Pro", "airpods pro 3"),
@@ -35,7 +35,7 @@ from price_samples import one_price_per_seller
         ("Apple iPhone SE 2.gene 2021, 64GB", "iphone se 2020 64gb"),
         ("Apple iPad 2 Mini A1489 32GB", "ipad mini 2 32gb"),
         ("Gaming PC Ryzen 5 9600X + RX 9070 XT Nitro+", None),
-        ("MacBook Air M1 SSD 512GB RAM 16GB", "macbook air m1 16gb 512gb"),
+        ("MacBook Air M1 SSD 512GB RAM 16GB", "macbook air 13 m1 16gb 512gb"),
         (
             "Lenovo Legion Slim 5 Ryzen 7 7840HS/RTX 4060/SSD 1000GB/RAM 32GB",
             "lenovo legion slim 5 ryzen 7 7840hs rtx 4060 32gb 1tb",

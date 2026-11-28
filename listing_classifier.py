@@ -22,6 +22,83 @@ def _strip_diacritics(text: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Slovak -> Czech
+# ---------------------------------------------------------------------------
+
+# Many Aukro/Bazos sellers write Slovak.  The rules below are written in
+# Czech, so common Slovak words are mapped to their Czech form before
+# matching ("vrchný kryt" -> "vrchni kryt", "nefunkčný" -> "nefunkcni",
+# "na doplnenie" -> "na dily").  Applied to the folded (no diacritics,
+# lower-case) text only; the listing itself is never changed.
+_SLOVAK_WORDS: dict[str, str] = {
+    # NOT "predam/predavam/predame": Czech "předám/předávám/předáme" (= I
+    # hand over) fold to the same spelling ("předám i nefunkční disk").
+    # The few rules that need the Slovak verb list it themselves.
+    "ponukam": "nabizim",
+    "funkcny": "funkcni",
+    "funkcna": "funkcni",
+    "funkcne": "funkcni",
+    "nefunkcny": "nefunkcni",
+    "nefunkcna": "nefunkcni",
+    "nefunkcne": "nefunkcni",
+    "vrchny": "vrchni",
+    "vrchna": "vrchni",
+    "spodny": "spodni",
+    "spodna": "spodni",
+    "horny": "horni",
+    "horna": "horni",
+    "klavesnica": "klavesnice",
+    "klavesnicou": "klavesnici",
+    "klavesnicu": "klavesnici",
+    "nabijacka": "nabijecka",
+    "nabijacku": "nabijecku",
+    "nabijacky": "nabijecky",
+    "bateria": "baterie",
+    "bateriu": "baterii",
+    "doska": "deska",
+    "dosku": "desku",
+    "zakladna": "zakladni",
+    "zakladnu": "zakladni",
+    "nezapne sa": "nezapne se",
+    "sa nezapne": "nezapne se",
+    "sa neda zapnut": "nejde zapnout",
+    "nejde zapnut": "nejde zapnout",
+    "neda sa zapnut": "nejde zapnout",
+    "nenabija": "nenabiji",
+    "nesvieti": "nesviti",
+    "poskodeny": "poskozeny",
+    "poskodena": "poskozena",
+    "poskodene": "poskozene",
+    # accessories: "Puzdro pre iPhone 13", "dokovacia stanica", "fólia"
+    "puzdro": "pouzdro",
+    "puzdra": "pouzdra",
+    "puzdrom": "pouzdrem",
+    "pre": "pro",
+    "dokovacia": "dokovaci",
+    "stanica": "stanice",
+    "stanicu": "stanici",
+    "folia": "folie",
+    "foliu": "folii",
+    "priehladny": "pruhledny",
+    "priehladna": "pruhledna",
+    "priehladne": "pruhledne",
+}
+# "na súčiastky" / "na dokompletovanie": sold for parts.  "na doplnenie" /
+# Czech "na doplnění" (incomplete) is read in the TITLE only (see
+# _INCOMPLETE_TITLE_RE): in a description "Na doplnenie: ..." also means
+# "to add: ...", and the folded text has lost the colon.
+_SLOVAK_PARTS_RE = re.compile(r"\bna\s+(?:dokompletovanie|suciastky)\b")
+_SLOVAK_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(map(re.escape, _SLOVAK_WORDS), key=len, reverse=True)) + r")\b"
+)
+
+
+def _slovak_to_czech(folded: str) -> str:
+    folded = _SLOVAK_PARTS_RE.sub("na dily", folded)
+    return _SLOVAK_WORD_RE.sub(lambda m: _SLOVAK_WORDS[m.group(0)], folded)
+
+
 def _fold_text(text: str | None) -> str:
     """
     Normalize text and remove Czech diacritics.
@@ -35,9 +112,9 @@ def _fold_text(text: str | None) -> str:
 
     normalized = normalize_text(text)
 
-    return normalize_text(
+    return _slovak_to_czech(normalize_text(
         _strip_diacritics(normalized)
-    )
+    ))
 
 
 def _matches_any(
@@ -250,6 +327,8 @@ _DESCRIPTION_ACCESSORY_ONLY_PATTERNS: tuple[str, ...] = (
 
     r"\btelefon\s+neni\s+soucasti\s+prodeje\b",
     r"\bnotebook\s+neni\s+soucasti\s+prodeje\b",
+    # Czech only: "předám původní displej zdarma" (= I'll hand over) folds
+    # to the Slovak "predám" (= I sell) and comes WITH a phone.
     r"\b(?:prodam|prodavam)\s+(?:(?:plne\s+)?(?:funkcni|originalni)\s+)?"
     r"(?:zakladni|matricni)\s+desk\w*",
     r"\b(?:prodam|prodavam)\s+(?:(?:plne\s+|zcela\s+)?(?:funkcni|originalni|"
@@ -318,7 +397,7 @@ _PART_AFTER_CAPACITY_RE = re.compile(
 
 def _fold_keep_punctuation(text: str) -> str:
     folded = _strip_diacritics(unicodedata.normalize("NFKC", text))
-    return re.sub(r"\s+", " ", folded.casefold()).strip()
+    return _slovak_to_czech(re.sub(r"\s+", " ", folded.casefold()).strip())
 
 
 # AirPods sold in pieces: "Levé sluchátko AirPods Pro 2", "Nabíjecí pouzdro
@@ -363,15 +442,23 @@ _PART_TITLE_EXTRA_RE = re.compile(
     r"|(?<!\+ )\b(?:spodni|horni|vrchni)\s+(?:kryt|vana|plast)\b"
     r"|(?<!\bcz )(?<!\bsk )(?<!\bus )(?<!\buk )(?<!\ben )(?<!\bde )(?<!\bceska )"
     r"(?<!\bnova )(?<!\bpodsvicena )(?<!\bslovenska )(?<!\banglicka )(?<!\bamericka )"
-    r"(?<!\bnemecka )(?<!\bqwerty )(?<!\bqwertz )\bklavesnice\s*$"
+    r"(?<!\bnemecka )(?<!\bqwerty )(?<!\bqwertz )"
+    # Slovak / feature adjectives: "podsvietená klávesnica", "RGB klávesnice"
+    r"(?<!\bpodsvietena )(?<!\brgb )(?<!\bnumericka )\bklavesnice\s*$"
 )
 # "MacBook Pro 13 2016 poškrábaný horní kryt": the state of the device's
 # own lid/bottom, not a lid for sale.
+# Slovak: "poškriabaný", "poškodený", "odretý", "prasknutý", "ošúchaný";
+# "vyměněný/vymenený spodní kryt" was replaced on the device itself.
+_WORN_LID = (
+    r"(?:poskrab|poskriab|poskoz|poskod|odren|odret|praskl|prasknut|promack|oskrab|ohnut|"
+    r"opotreb|otluc|osuch|vymenen|menen)"
+)
 _WORN_COVER_RE = re.compile(
-    r"\b(?:poskrab|poskoz|odren|praskl|promack|oskrab|ohnut|opotreb|otluc)\w*\s+"
+    r"\b" + _WORN_LID + r"\w*\s+"
     r"(?:spodni|horni|vrchni)\s+(?:kryt|vana|plast)\w*"
     r"|\b(?:spodni|horni|vrchni)\s+(?:kryt|vana|plast)\w*\s+(?:je\s+)?(?:\w+\s+)?"
-    r"(?:poskrab|poskoz|odren|praskl|promack|oskrab|ohnut|opotreb|otluc)\w*"
+    + _WORN_LID + r"\w*"
 )
 # "iPad 10 64 GB + klávesnice", "... s klávesnicí": a device WITH a keyboard.
 _BUNDLED_KEYBOARD_RE = re.compile(
@@ -381,6 +468,32 @@ _BUNDLED_KEYBOARD_RE = re.compile(
 _WHOLE_DEVICE_SPECS_RE = re.compile(
     r"\b(?:rtx|gtx)\s*\d{4}|\b\d{2,3}\s*hz\b|\bnotebook\b|\blaptop\b"
 )
+
+
+_INCOMPLETE_TITLE_RE = re.compile(
+    r"\b(?:na|k)\s+(?:doplneni|doplnenie|dokompletovani|dokompletovanie)\b"
+)
+
+
+def _is_display_panel(title: str, description: str) -> bool:
+    """"LENOVO Thinkpad LCD display", "iPhone 12 OLED displej": a panel for
+    sale.  ``description`` is folded by _fold_text.
+
+    A notebook title ending "OLED/IPS/FHD/dotykový displej" names a feature
+    ("Acer Swift Go 14 OLED displej" was an 11,490 CZK notebook): only "LCD
+    display/panel" is a bare panel there; on an iPhone/iPad "OLED displej"
+    after the model is the part.  Specs in the title (capacity, CPU, RTX,
+    Hz, "notebook") or in the description (capacity, CPU) mean a device.
+    """
+    text = _fold_keep_punctuation(title).replace("_", " ")
+
+    return bool(
+        _DISPLAY_PART_TITLE_RE.search(text)
+        and (_PHONE_TITLE_RE.search(text) or _LCD_PANEL_TITLE_RE.search(text))
+        and not _WHOLE_DEVICE_SPECS_RE.search(text)
+        and not _WHOLE_DEVICE_HINT_RE.search(text)
+        and not _DEVICE_SPECS_HINT_RE.search(description)
+    )
 
 
 def _is_spare_part_title(title: str) -> bool:
@@ -398,6 +511,9 @@ def _is_spare_part_title(title: str) -> bool:
 
     return bool(
         _PART_ANYWHERE_RE.search(text)
+        # "Lenovo IdeaPad 1 15IGL7 》 Laptop na doplnenie", "ThinkPad T61
+        # barebone na doplnění": sold incomplete.
+        or _INCOMPLETE_TITLE_RE.search(text)
         or (_PART_TITLE_EXTRA_RE.search(extra_text) and not _BUNDLED_KEYBOARD_RE.search(text))
         or (_PART_AT_START_RE.search(text) and not whole_device)
         or _PART_AFTER_SEPARATOR_RE.search(text)
@@ -503,6 +619,129 @@ _NEGATED_REPLICA_RE = re.compile(
 _NEW_BATTERY_PHONE_TITLE_RE = re.compile(
     r"^(?:nova|novou|nove)\s+baterie\s+(?:apple\s+)?(?:iphone|ipad)\b.*\b\d+\s*(?:gb|tb)\b"
 )
+
+
+# Accessories that name the device they fit ANYWHERE in the title:
+#   "Lenovo ThinkPad Pro Dock 90W", "Incase průhledný ochranný kryt na
+#   MacBook Air", "Spigen obal pro iPhone 15".  "ThinkPad T480 + dock" and
+#   "iPhone 13 s ochranným krytem" are bundles (see _is_accessory_anywhere).
+_ACCESSORY_ANYWHERE_RES: tuple[re.Pattern[str], ...] = (
+    # "dock konektor" is an old iPhone's charging port ("vadný dock konektor").
+    re.compile(r"\b(?:dokovaci\s+stanic\w*|docking(?:\s+station)?|dock(?!\s*-?\s*konekt))\b"),
+    re.compile(
+        r"\b(?:ochrann\w*|pruhledn\w*|silikonov\w*|kozen\w*|hardshell|flipov\w*)\s+"
+        r"(?:\w+\s+)?(?:kryt\w*|obal\w*|pouzdr\w*|case|folie|sklo)\b"
+    ),
+    # "kryt na iPhone", "Kryty a sklo na iPhone", "Geometrický kryt Aulumu
+    # A29 pro AirPods 4"
+    re.compile(
+        r"\b(?:kryt\w*|obal\w*|pouzdr\w*|case|cover|brasna|batoh|folie|sklo)\s+"
+        r"(?:[\w-]+\s+){0,2}?(?:na|pro)\s+(?:\w+\s+)?"
+        r"(?:macbook|iphone|ipad|notebook|laptop|air\s*pods?)\b"
+    ),
+)
+_DEVICE_WORD_RE = re.compile("|".join(_DEVICE_MARKERS))
+# A model token after "a/i/&/,": "iPhone 13 a 14 ochranné sklo", "iPhone X,
+# XS kryt" list the models a glass fits, they bundle nothing.
+_MODEL_TOKEN = r"(?:\d|x[rs]?\b|se\b|pro\b|max\b|mini\b|plus\b|air\b)"
+# Between the device and the accessory: "+", "&", a comma, or a WHOLE word
+# s/se/a/i/v/vč./včetně/plus/navíc/k tomu.  "iPhone SE" and "iPhone 15
+# Plus" are model names, not "with"/"plus".  A dash is not enough ("HP
+# UltraSlim 2013 - Dokovací stanice").
+_BUNDLE_GAP_RE = re.compile(
+    r"\+"
+    r"|&(?!\s*" + _MODEL_TOKEN + r")"
+    r"|,(?!\s*(?:\d{1,2}(?![x\d])|x[rs]?\b|se\b|pro\b|max\b|mini\b|plus\b))"
+    r"|\b(?:a|i)\b(?!\s+" + _MODEL_TOKEN + r")"
+    r"|\b(?:s|v|ve|vc|vcetne|navic|tomu|spolu)\b"
+    r"|(?<!\biphone )(?<!, )\bse\b(?!\s+(?:20\d\d|\d)\b)"
+    r"|(?<!\d )(?<!\ds )\bplus\b"
+)
+# "/" and "|" join a LIST ("iPhone 12 Pro / ochranné sklo / kryt"); a single
+# one may just label the product ("MacBook Air 13 / kožený obal").
+_LIST_BAR_RE = re.compile(r"(?:(?<=\s)[/|]|[/|](?=\s))(?!\s*\d)")
+_ANY_BAR_RE = re.compile(r"(?<=\s)[/|]|[/|](?=\s)")
+# "(" opens a list of extras: "(ochranné sklo, kryt, krabice)", "(dock,
+# nabíječka)" - not "(silikonový kryt)".
+_PAREN_LIST_AFTER_RE = re.compile(r"^[^)]*?(?:,|\+|&|\ba\b)")
+# "... ochranné sklo zdarma", "dokovací stanice v ceně" ("doprava zdarma" is
+# shipping, "2+1 zdarma" a promotion).
+_FREE_AFTER_RE = re.compile(
+    r"^\W*(?:[\w.-]+\W+){0,3}?(?<!doprava )(?<!postovne )(?<!posta )(?<!doruceni )(?<!\d )"
+    r"(?:zdarma|gratis|v\s+cene|jako\s+darek|darkem|navic)\b"
+)
+# A description of a phone/notebook itself (battery health, cycles, RAM):
+# "iPhone 13 Pro ochranné sklo" + "kondice baterie 88 %" sells the phone.
+_DEVICE_FACTS_RE = re.compile(
+    r"\b(?:kondic\w*|zdravi|stav)\s+baterie\b"
+    r"|\bbaterie\s+(?:je\s+|ma\s+|na\s+)?\d{2,3}\b(?!\s*(?:mah|wh|w|v)\b)"
+    r"|\b\d{2,4}\s+cykl\w*|\bodhlasen\w*\s+(?:z|ze|od)\s+icloud\w*"
+    r"|\b\d{1,2}\s*gb\s+(?:ram|ddr\d?)\b|\bram\s+\d{1,2}\s*gb\b"
+)
+
+# "LENOVO Thinkpad LCD display", "iPhone 12 OLED displej": a panel for sale
+# (nominative only: "s dotykovým displejem" = WITH a touch display).
+_DISPLAY_PART_TITLE_RE = re.compile(
+    r"\b(?:lcd|oled|ips|fhd|full\s*hd|dotykov\w*|touch)\s+(?:displej|display|panel)\s*$"
+)
+_LCD_PANEL_TITLE_RE = re.compile(r"\blcd\s+(?:displej|display|panel)\s*$")
+_PHONE_TITLE_RE = re.compile(r"\b(?:i\s?phone\w*|ipad\w*)\b")
+# Specs of a whole device: "8GB", "8/240", "i5", "Ryzen", "NTB".  A capacity
+# glued to letters is a model number (Dell "WD19TB" dock).
+_DEVICE_SPECS_HINT_RE = re.compile(
+    r"(?<![a-z\d])\d{1,4}\s*(?:gb|tb)\b|\b\d{1,2}\s*/\s*\d{3,4}\b|"
+    r"\b(?:i[3579]|ryzen|celeron|pentium|m[1-4])\b|\bntb\b"
+)
+_WHOLE_DEVICE_HINT_RE = re.compile(
+    _DEVICE_SPECS_HINT_RE.pattern + r"|\bnotebook\b|\blaptop\b"
+    # "Lenovo ThinkPad x240, IPS display": a feature after a comma.
+    r"|,\s*(?:\w+\s+)?(?:lcd|oled|ips|fhd|full\s*hd|dotykov\w*|touch)\s+(?:displej\w*|display)\s*$"
+)
+
+
+def _is_accessory_anywhere(title: str, description: str = "") -> bool:
+    """``title`` folded with punctuation kept (the "+" of a bundle),
+    ``description`` folded by _fold_text.
+
+    The accessory is the subject unless a device is named BEFORE it and a
+    bundle marker, a gift ("zdarma", "v ceně") or the device's specs tie them
+    together: "ThinkPad T480 + USB-C dock", "iPhone 13, nové ochranné sklo",
+    "iPhone 12 mini v silikonovém obalu", "HP EliteBook 830 G5 i5 8GB dock".
+    The gap is read from the FIRST device word ("ThinkPad T470 + Lenovo Pro
+    Dock": the dock's own brand is not the device).
+    """
+    for pattern in _ACCESSORY_ANYWHERE_RES:
+        for match in pattern.finditer(title):
+            before = title[: match.start()]
+            device = _DEVICE_WORD_RE.search(before)
+
+            if device is None:
+                # "Spigen obal pro iPhone 15", "Apple Silicone Case pro ..."
+                return True
+
+            after = title[match.end():]
+            paren = before.rfind("(")
+
+            if (
+                _BUNDLE_GAP_RE.search(before, device.end())
+                or (
+                    _LIST_BAR_RE.search(before, device.end())
+                    and len(_ANY_BAR_RE.findall(title)) >= 2
+                )
+                or (
+                    paren > device.end()
+                    and ")" not in before[paren:]
+                    and _PAREN_LIST_AFTER_RE.search(after)
+                )
+                or _FREE_AFTER_RE.search(after)
+                or _DEVICE_SPECS_HINT_RE.search(before)
+                or _DEVICE_FACTS_RE.search(description)
+            ):
+                continue
+
+            return True
+
+    return False
 
 
 def _is_accessory_only(
@@ -769,19 +1008,20 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         # "praskly na zadni strane", "prasklý na přední straně malinko"
         r"\bpraskl\w*\s+(?:\w+\s+)?na\s+(?:zadni|predni)\s+stran\w*",
         # "prasklé zadní i přední sklo", "prasklého zadního skla"
-        r"\bpraskl\w*\s+(?:(?:zadni\w*|predni\w*)\s+(?:(?:i|a)\s+(?:zadni\w*|predni\w*)\s+)?)?"
+        r"\bprask(?:l|nut)\w*\s+(?:(?:zadni\w*|predni\w*)\s+(?:(?:i|a)\s+(?:zadni\w*|predni\w*)\s+)?)?"
         r"(?:sklo|skla|skle|sklicko|sklicka|cock\w*|displej\w*|display|lcd|obrazovk\w*|zada)\b",
         # "prasklý zadní kryt" (a notebook's lid is a minor defect, removed
         # before this check)
         r"\bpraskl\w*\s+zadni\s+kryt\w*",
         r"\b(?:sklo|sklicko|cocka|cocky|displej|display|lcd|obrazovka|zada)\s+"
-        r"(?:je\s+|jsou\s+)?praskl\w*",
+        r"(?:je\s+|jsou\s+)?prask(?:l|nut)\w*",
     ),
     "broken": (
         r"\brozbit\w*",
     ),
     # "Touch ID snímač otisků prstů nefunkční"
     "face_id_broken": (
+        r"\bbez\s+(?:funkcniho\s+)?face\s*id\b",
         r"\bface\s*id(?:\s+(?!" + _FAIL + r")[^\s.]+){0,3}?\s+(?:je\s+)?" + _FAIL,
         r"\b" + _FAIL + r"\s+(?:\w+\s+)?face\s*id\b",
     ),
@@ -809,6 +1049,7 @@ _RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         r"\bservice\s+battery\b",
         r"\bbaterie\s+servis\b",
         r"\bservis\s+baterie\b",
+        r"\bdoporucen\w*\s+servis\b",
     ),
     # "Stav baterie 78 %" ("%" is removed by normalization).
     "battery_below_80": (
@@ -829,7 +1070,7 @@ _BATTERY_INFO_FLAGS = frozenset({"service_battery", "battery_below_80"})
 # A damage noun (any case) as the first item after a negator.
 _DMG_STEM = (
     r"(?:(?:po|na)?prask\w*|rozbit\w*|vytop\w*|polit\w*|z?oxid\w*|po\s+vode|ve?\s+vod[eyu]\b|do\s+vody\b|"
-    r"zatek\w*|zatec\w*|pruh\w*|pixel\w*|burn\s*-?\s*in|vypal\w*|vad\w*|zavad\w*|"
+    r"zatek\w*|zatec\w*|pruh\w*|pixel\w*|burn\s*-?\s*in|vypal\w*|vad\w*|zavad\w*|vlasecnic\w*|"
     r"sim\s*-?\s*lock\w*|skrab\w*|oder\w*|odren\w*|flek\w*|skvrn\w*|car[ayu]?\b|carek\b|"
     r"cark\w*|lin(?:ek|ky|ka|ku)\b|promack\w*|dulk\w*|dulek\b|otlak\w*|deformac\w*|"
     r"trhlin\w*|poskozen\w*|nafouk\w*|whitespot\w*|white\s*-?\s*spots?\b|"
@@ -897,7 +1138,7 @@ _BENIGN_DAMAGE_PATTERNS: tuple[str, ...] = (
     # A cracked phone case ("praskly obal", "kryt je popraskany") - not the
     # phone's own back ("zadni kryt je popraskany").
     r"\b(?:po|na)?prask\w*\s+(?:\w+\s+)?(?:obal\w*|pouzdr\w*|nabijeck\w*|kabel\w*|"
-    r"(?<!zadni )(?<!spodni )(?<!horni )(?<!vrchni )kryt(?:u|em)?\b)",
+    r"(?<!zadni )(?<!spodni )(?<!horni )(?<!vrchni )kryt(?:u|em)?\b(?!\s+bater))",
     # "Nové ochranné sklo, staré bylo prasklé": the old protector.
     r"\bstar[eaoy]\w*\s+(?:byl[aoy]?\s+)?prask\w*",
     # "Prasklý není"
@@ -1267,7 +1508,8 @@ _NON_DEVICE_FAILURE_PATTERNS: tuple[str, ...] = (
 
 
 # iPhone/iPad damage (read after the benign wording is removed).
-_PHONE_CRACK_RE = re.compile(r"\b(?:po|na)?prask\w*")
+# "vlásečnice na displeji" (a hairline crack); not "vlásečnicové škrábance".
+_PHONE_CRACK_RE = re.compile(r"\b(?:po|na)?prask\w*|\bvlasecnic[ei]\b")
 _PHONE_DAMAGED_SCREEN_RE = re.compile(
     r"\bposkozen\w*\s+(?:\w+\s+)?(?:displej\w*|display\w*|lcd|obrazovk\w*|sklo|skla|sklem)\b"
     # not "chrání obrazovku před poškozením"
@@ -1475,6 +1717,16 @@ _PHONE_MINOR_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
 # notebook the phrase is removed as a minor defect before this check).
 _MANUAL_FUNCTIONAL_DEFECT_PATTERNS["battery_issue"] = _MINOR_DEFECT_PATTERNS["battery_issue"]
 _MANUAL_FUNCTIONAL_DEFECT_PATTERNS["display_pixel"] = _MINOR_DEFECT_PATTERNS["display_pixel"]
+# "poškozený displej", "displej je poškozený" (adjective only: "bez
+# poškození displeje" is the opposite).
+_MANUAL_FUNCTIONAL_DEFECT_PATTERNS["display_issue"] = (
+    *_MANUAL_FUNCTIONAL_DEFECT_PATTERNS["display_issue"],
+    r"\bposkozen(?:y|a|e|ym|eho|ou)?\s+(?:displej\w*|display|lcd|obrazovk\w*)\b",
+    r"\b(?:displej|display|lcd|obrazovka)\s+(?:je\s+)?poskozen\w*",
+    # MacBook "Flexgate": the display backlight dies when the lid opens.
+    r"\bflex\s*-?\s*gate\b",
+    r"\bproblem\w*\s+s\s+podsvicen\w*\s+(?:displej\w*|display|lcd|obrazovk\w*)",
+)
 
 # Only notebooks: an iPhone/iPad/AirPods battery, camera, port or
 # fingerprint failure is serious.
@@ -1601,6 +1853,7 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bdiely\s+(?:z|zo)\b",
     r"\bnejde\s+(?:zapnout|spustit)\b",
     r"\bnezapne\s+se\b",
+    r"\bse\s+nezapne\b",
     r"\bnezapina\b",
     r"\bnebootuje\b",
     r"\bbootloop\w*",
@@ -1612,6 +1865,8 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bnenabehn\w*",
     r"\bnenabootuj\w*",
     r"\bnestartuj\w*",
+    r"\bnenastartuj\w*",
+    r"\bneda\s+se\s+(?:\w+\s+)?zapn\w*",
     r"\bnenaskoc\w*",
     r"\bnejde\s+(?:\w+\s+){0,2}?zapn\w*",
     r"\b(?:notebook|ntb|pocitac|telefon|iphone|ipad|macbook)\s+(?:\w+\s+)?nejede\b",
@@ -1636,7 +1891,8 @@ _PARTS_PATTERNS: tuple[str, ...] = (
     r"\bvadny\s+kus\b",
     r"\bzavad\w*\s+na\s+(?:zakladni\s+)?desce\b",
     r"\b(?:vhodn\w*|urcen\w*|idealni)\s+(?:na\s+opravu|k\s+oprave)\b",
-    r"\b(?:na\s+opravu|k\s+oprave)\s+(?:nebo|ci)\s+(?:na\s+)?(?:dily|nd)\b",
+    # "na opravu nebo ND", "Na opravu/ND" (the slash is folded away).
+    r"\b(?:na\s+opravu|k\s+oprave)\s+(?:(?:nebo|ci|a)\s+)?(?:na\s+)?(?:dily|nd)\b",
     r"\bpro\s+opravar\w*",
     # "pro kutila", "pro šikovného kutila", "na opravu pro kutila"
     r"\b(?:pro|na)\s+(?:\w+\s+){0,2}?kutil\w*",
@@ -1801,6 +2057,74 @@ def is_bundle_title(title: str) -> bool:
 # ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Defects stated in other words (review v6: 9 of 11 broken devices in the
+# alert history were announced as working)
+# ---------------------------------------------------------------------------
+
+_DEFECT_PART = (
+    r"(?:face\s*id|touch\s*id|kamer\w*|fotoapar\w*|fotak\w*|displej\w*|display|dotyk\w*|"
+    r"reproduktor\w*|mikrofon\w*|sluchatk\w*|wifi|wi-fi|bluetooth|nabijeni|nfc|true\s*tone|"
+    r"vibrac\w*|tlacitk\w*|klavesnic\w*|touchpad\w*|trackpad\w*)"
+)
+# Matched on the text BEFORE minor defects are removed: "Vady: prasklý
+# rámeček displeje" would otherwise read "vady displeje".
+_STATED_DEFECT_PATTERNS: dict[str, tuple[str, ...]] = {
+    # "funkční až na (odemykání pomocí) Face ID", "vše funguje kromě face id"
+    "component_issue": (
+        r"\b(?:funkcni|funguje|funkcny)\s+(?:(?:plne|vse|vsechno|uplne)\s+)?(?:az\s+na|krome|mimo)\s+"
+        r"(?:(?!skrab|oder|kosmet|opotreb|vlasec|drobn)\w+\s+){0,3}?" + _DEFECT_PART,
+        # "bez funkční přední kamery"
+        r"\bbez\s+funkcn\w*\s+(?:(?:zadni|predni|hlavni)\s+)?" + _DEFECT_PART,
+        # "přestalo fungovat Face ID / tlačítko Touch ID / půlka klávesnice",
+        # "Face ID přestalo fungovat" (not the keyboard BACKLIGHT: minor)
+        r"\bprestal\w*\s+(?:\w+\s+)?fungovat\s+(?:(?:zadni|predni|hlavni|horni|spodni|levy|pravy|"
+        r"leve|prave|pulka|cast|tlacitko)\s+)?" + _DEFECT_PART,
+        r"(?<!podsviceni )(?<!podsvetleni )" + _DEFECT_PART
+        + r"\s+(?:\w+\s+)?prestal\w*\s+(?:\w+\s+)?fungovat\b",
+    ),
+    "display_issue": (
+        # "černé tečky na displeji", "displej s černou tečkou", "na displayi je
+        # jedno světlejší místo" - not "bílé tečky na boku", "na displeji
+        # není ani tečka"
+        r"\b(?:cern\w*|bil\w*|svetl\w*|tmav\w*|barevn\w*|mrtv\w*)\s+tec(?:ky|ka|ek|kou|kami)\s+"
+        r"(?:\w+\s+)?(?:na|v|ve)\s+(?:displej\w*|display\w*|obrazovc\w*|lcd)",
+        r"\b(?:displej\w*|display)\s+s\s+(?:\w+\s+)?(?:cern\w*|bil\w*|svetl\w*|tmav\w*)\s+teck\w*",
+        r"\b(?:na|v|ve)\s+(?:displej\w*|display\w*|obrazovc\w*|lcd)\s+"
+        r"(?:(?!neni|nejsou|zadn|ani\b|bez\b)\w+\s+){0,3}?"
+        r"(?:(?:svetl\w*|tmav\w*)\s+(?:mist\w*|flek\w*|skvrn\w*)|(?:cern\w*\s+|bil\w*\s+)?tec(?:ky|ek))\b",
+        # "dotyk ale proklikává" (ghost touches)
+        r"\b(?:dotyk\w*|displej\w*|display)\s+(?:\w+\s+){0,2}?proklikav\w*",
+        # "poškozený displej", "displej je poškozený" (not "nepoškozený", "bez
+        # poškození", "displej není poškozený")
+        r"\bposkozen(?:y|a|e|eho|ou|ym)\s+(?:\w+\s+)?(?:displej\w*|display|lcd|obrazovk\w*)",
+        r"\b(?:displej|display|lcd|obrazovka)\s+(?:je\s+)?(?:(?!neni|ne\b|nijak|vubec|nikdy)\w+\s+)?"
+        r"poskozen(?:y|a|e|ou)\b",
+        # "displej má drobnou vadu", "vada displeje"
+        r"\b(?:displej\w*|display|lcd|obrazovk\w*)\s+ma\s+(?:\w+\s+)?vad\w*",
+        r"(?<!bez )(?<!zadna )(?<!zadne )(?<!zadnou )\bvad[ay]\s+(?:na\s+)?"
+        r"(?:displeji|displeje|displayi|obrazovce|obrazovky|lcd)\b",
+    ),
+    # "MacBook je bohužel poškozený", "telefon byl poškozen"
+    "damaged": (
+        r"\b(?:macbook|notebook|ntb|laptop|telefon|mobil|iphone|ipad|tablet|pocitac|zarizeni)\s+"
+        r"(?:je|byl|jsou)\s+(?:bohuzel\s+|mirne\s+|lehce\s+)?poskozen(?:y|a|e|o)?\b",
+    ),
+    # "nevyplatí se mi opravovat", "opravu už nechci řešit", "oprava by vyšla na 10 000"
+    "needs_repair": (
+        r"\bnevyplati\s+se\s+(?:mi\s+|to\s+)?(?:\w+\s+)?oprav\w*",
+        r"\boprav\w*\s+(?:uz\s+|jiz\s+)?(?:nechci|nebudu|nemam\s+(?:cas|chut))\s+(?:\w+\s+)?res\w*",
+        r"\boprav\w*\s+by\s+(?:\w+\s+){0,3}?(?:vysla|stala|stoji|vyjde|vychazela)\b",
+    ),
+}
+
+# "klávesy chybí", "chybí 3 klávesy": a notebook's minor key defect (-5 %).
+_MINOR_DEFECT_PATTERNS["key_issue"] = _MINOR_DEFECT_PATTERNS["key_issue"] + (
+    r"\bklaves[ay]?\s+(?:(?!je\b)\w+\s+)?chybi\b",
+    r"\bchybi\s+(?:\d+\s+|par\s+|nekolik\s+|jedn\w*\s+|dve\s+|tri\s+)?klaves(?:a|y|u)?\b",
+)
+
 
 def classify_listing(
     title: str,
@@ -2039,7 +2363,7 @@ def classify_listing(
     if _is_accessory_only(
         title_text,
         description_text,
-    ):
+    ) or _is_accessory_anywhere(_fold_keep_punctuation(title), description_text):
         return ClassificationResult(
             decision="reject",
             item_type="accessory",
@@ -2053,7 +2377,7 @@ def classify_listing(
             ),
         )
 
-    if _is_spare_part_title(title) or (
+    if _is_spare_part_title(title) or _is_display_panel(title, description_text) or (
         is_airpods and _AIRPODS_PIECE_DESCRIPTION_RE.search(description_text)
     ):
         return ClassificationResult(
@@ -2145,7 +2469,7 @@ def classify_listing(
     manual_defect_flags = pre_minor_flags + _find_matching_patterns(
         damage_text,
         _MANUAL_FUNCTIONAL_DEFECT_PATTERNS,
-    )
+    ) + _find_matching_patterns(pre_minor_text, _STATED_DEFECT_PATTERNS)
 
     if not is_laptop and not is_airpods:
         manual_defect_flags += _find_matching_patterns(
